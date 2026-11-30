@@ -53,6 +53,46 @@ test('Database opens the tool in the admin, on the site’s own database', async
   await expect(app(page).getByRole('table', { name: 'Columns' })).toContainText('email')
 })
 
+// The plugin's whole cost on a screen that isn't its own is its menu entry: nothing is asked of
+// it, and none of its code reaches the page.
+test('asks nothing of the plugin on the admin’s other screens', async ({ page }) => {
+  const asked: string[] = []
+  page.on('request', (request) => {
+    const { pathname } = new URL(request.url())
+    if (pathname.startsWith('/api/p/db/')) asked.push(pathname)
+  })
+  await signIn(page)
+  await page.goto('/admin/settings')
+  await expect(page.getByRole('heading', { level: 1 })).toBeVisible()
+  await page.waitForLoadState('networkidle')
+  expect(asked).toEqual([])
+  const html = await (await page.request.get('/admin/settings')).text()
+  expect(html).not.toContain('otw-db-app')
+  expect(html).not.toContain('/api/p/db/')
+})
+
+// The editor is CodeMirror, more than half of the app's script: opening Database to browse
+// doesn't download it.
+test('fetches the SQL editor’s code when the first editor opens, and not before', async ({
+  page,
+}) => {
+  const scripts: string[] = []
+  page.on('request', (request) => {
+    const { pathname } = new URL(request.url())
+    if (pathname.startsWith('/api/p/db/assets/') && pathname.endsWith('.js')) scripts.push(pathname)
+  })
+  await openDatabase(page)
+  await app(page)
+    .getByRole('button', { name: /^cms_users/ })
+    .click()
+  await expect(app(page).getByRole('grid', { name: 'public.cms_users' })).toBeVisible()
+  expect(scripts).toHaveLength(1)
+  await app(page).getByRole('button', { name: 'New SQL editor' }).click()
+  await expect(app(page).locator('.tab-body:not([hidden]) .cm-content')).toBeVisible()
+  expect(scripts).toHaveLength(2)
+  expect(scripts[1]).toMatch(/^\/api\/p\/db\/assets\/Editor-[\w-]+\.js$/)
+})
+
 test('runs SQL on it, with the warning in view, and read-only', async ({ page }) => {
   await openDatabase(page)
   await app(page).getByRole('button', { name: 'New SQL editor' }).click()

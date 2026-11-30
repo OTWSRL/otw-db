@@ -169,6 +169,49 @@ test('runs the statement at the cursor, or all of them, from the SQL editor', as
   await expect(cell(page, 'Result', 1, 2)).toHaveText('user1@example.com')
 })
 
+// The editor is CodeMirror, more than half of the app's script. A visit that only browses tables
+// must not download it.
+test('fetches the SQL editor’s code when the first editor opens, and not before', async ({
+  page,
+}) => {
+  const scripts: string[] = []
+  page.on('request', (request) => {
+    if (request.resourceType() === 'script') scripts.push(new URL(request.url()).pathname)
+  })
+  await open(page, 'Blog')
+  await page.getByRole('button', { name: /^users/ }).click()
+  await expect(cell(page, 'public.users', 1, 2)).toHaveText('user1@example.com')
+  expect(scripts).toHaveLength(1)
+
+  const editor = page.locator('.tab-body:not([hidden]) .cm-content')
+  await page.keyboard.press(`${MOD}+e`)
+  await expect(editor).toBeVisible()
+  expect(scripts).toHaveLength(2)
+  expect(scripts[1]).toMatch(/\/assets\/Editor-[\w-]+\.js$/)
+  // A second editor has the code already.
+  await page.keyboard.press(`${MOD}+e`)
+  await expect(editor).toBeVisible()
+  expect(scripts).toHaveLength(2)
+})
+
+test('says so when the editor’s code can’t be fetched, and tries again when asked', async ({
+  page,
+}) => {
+  await open(page, 'Blog')
+  let refuse = true
+  await page.route('**/assets/Editor-*.js', (route) => (refuse ? route.abort() : route.continue()))
+  await page.keyboard.press(`${MOD}+e`)
+  const failed = page.getByRole('alert').filter({ hasText: 'The editor didn’t load.' })
+  await expect(failed).toBeVisible()
+  refuse = false
+  await failed.getByRole('button', { name: 'Try again' }).click()
+  const editor = page.locator('.tab-body:not([hidden]) .cm-content')
+  await editor.click()
+  await page.keyboard.insertText('SELECT 7 AS seven')
+  await page.keyboard.press(`${MOD}+Enter`)
+  await expect(cell(page, 'Result', 1, 1)).toHaveText('7')
+})
+
 test('shows where a statement went wrong', async ({ page }) => {
   await open(page, 'Blog')
   await sql(page, 'SELECT 1;\n\nSELECT *\n  FROM nowhere')

@@ -63,7 +63,8 @@ const theme = EditorView.theme({
   },
 })
 
-interface Props {
+/** What a SQL editor is given. */
+export interface EditorProps {
   value: string
   onChange(value: string): void
   /** ⌘↵ runs the statement at the cursor, ⇧⌘↵ them all. */
@@ -85,7 +86,15 @@ const DIALECTS: Record<string, SQLDialect> = {
 }
 
 /** The SQL editor: CodeMirror 6, in the database's dialect, completion from the schema. */
-export function Editor({ value, onChange, onRun, schema, defaultSchema, kind, label }: Props) {
+export function Editor({
+  value,
+  onChange,
+  onRun,
+  schema,
+  defaultSchema,
+  kind,
+  label,
+}: EditorProps) {
   const dialect = DIALECTS[kind] ?? PostgreSQL
   const host = useRef<HTMLDivElement>(null)
   const view = useRef<EditorView | null>(null)

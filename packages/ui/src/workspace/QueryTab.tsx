@@ -9,7 +9,7 @@ import { download, ExportMenu } from '../ui/ExportMenu.tsx'
 import { Icon } from '../ui/icons.tsx'
 import { useWorkspace } from './context.ts'
 import { DataGrid, type Cell } from './DataGrid.tsx'
-import { Editor } from './Editor.tsx'
+import { EditorOnDemand } from './EditorOnDemand.tsx'
 
 interface Outcome {
   statement: Statement
@@ -148,7 +148,7 @@ export function QueryTab({
         </div>
       )}
       <div className="query" ref={body} style={{ ['--editor' as string]: `${editorShare}%` }}>
-        <Editor
+        <EditorOnDemand
           value={sql}
           onChange={onChange}
           onRun={run}

@@ -1,5 +1,12 @@
 # @otwdesign/db
 
+## 1.4.2
+
+### Patch Changes
+
+- @otwdesign/db-core@1.4.2
+  - @otwdesign/db-node@1.4.2
+
 ## 1.4.1
 
 ### Patch Changes

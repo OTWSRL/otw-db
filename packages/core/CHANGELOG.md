@@ -1,5 +1,12 @@
 # @otwdesign/db-core
 
+## 1.4.2
+
+### Patch Changes
+
+- Updated dependencies [1183741]
+  - @otwdesign/db-ui@1.4.2
+
 ## 1.4.1
 
 ### Patch Changes

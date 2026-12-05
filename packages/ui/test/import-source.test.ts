@@ -322,18 +322,33 @@ describe('a file that isn’t UTF-8', () => {
 })
 
 describe('a .gz that isn’t whole', () => {
-  const gz = gzipSync('INSERT INTO t VALUES (1);\n'.repeat(40_000))
+  const text = 'INSERT INTO t VALUES (1);\n'.repeat(40_000)
+  const gz = gzipSync(text)
   const damaged = 'This .gz can’t be read: it is damaged, cut short, or several gzip files joined.'
 
   it.each([
     ['cut short', gz.subarray(0, gz.length - 20)],
     ['no more than its first bytes', gz.subarray(0, 12)],
-    ['two gzip files joined', Buffer.concat([gz, gz])],
     ['followed by other bytes', Buffer.concat([gz, Buffer.from('junk')])],
   ])('is refused when it is %s', async (_, bytes) => {
     const error = await refusal(new Blob([bytes as BlobPart]))
     expect(error.message).toBe(damaged)
     expect(error.offset).toBeUndefined()
+  })
+
+  // Browsers and Node from 24 on unpack as the Compression Streams standard says, and refuse what
+  // comes after the first gzip file's end. Node 22 unpacks every one, as gunzip does. Either way
+  // nothing of such a file is ever read in part.
+  const standard = Number(process.versions.node.split('.')[0]) >= 24
+  it('is refused when it is two gzip files joined, or read whole where every one is unpacked', async () => {
+    const file = new Blob([Buffer.concat([gz, gz]) as BlobPart])
+    if (standard) {
+      const error = await refusal(file)
+      expect(error.message).toBe(damaged)
+      expect(error.offset).toBeUndefined()
+    } else {
+      expect((await pieces(file)).join('')).toBe(text + text)
+    }
   })
 
   it('is refused when a byte inside it is wrong', async () => {

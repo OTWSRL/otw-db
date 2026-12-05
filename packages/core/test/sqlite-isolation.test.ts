@@ -1,5 +1,5 @@
 import { spawn, spawnSync } from 'node:child_process'
-import { existsSync } from 'node:fs'
+import { existsSync, statSync } from 'node:fs'
 import { mkdtemp, rm } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
@@ -220,19 +220,29 @@ describe('a SQLite connection, one statement after another', () => {
     // Killed while it wrote, a statement leaves its journal beside the file. A handle that may
     // write undoes it when it next reads; the grid's, which may only read, couldn't, and failed.
     host.exec('CREATE TABLE filling (n INTEGER)')
-    await expect(
-      driver.query(
-        'WITH RECURSIVE c(x) AS (SELECT 1 UNION ALL SELECT x + 1 FROM c) INSERT INTO filling SELECT x FROM c',
-        { ...WRITE, timeoutMs: 400 },
-      ),
-    ).rejects.toThrow('ran past its 400 ms limit')
+    const journal = `${file}-journal`
+    const before = statSync(file).size
+    const controller = new AbortController()
+    const running = driver.query(
+      'WITH RECURSIVE c(x) AS (SELECT 1 UNION ALL SELECT x + 1 FROM c) INSERT INTO filling SELECT x FROM c',
+      { ...WRITE, timeoutMs: 60_000, signal: controller.signal },
+    )
+    // Stopped once the write has reached the file itself, so that there is something to undo.
+    // Until then its journal's header is left blank, which SQLite takes as nothing to undo: the
+    // journal stays, the file is whole. A clock stopped it there on a busy machine.
+    await vi.waitFor(() => expect(statSync(file).size).toBeGreaterThan(before), {
+      timeout: 30_000,
+      interval: 10,
+    })
+    controller.abort()
+    await expect(running).rejects.toMatchObject({ code: 'canceled' })
     const grid = await driver.rows(
       { schema: 'main', table: 'users', limit: 10, offset: 0, order: [{ column: 'id' }] },
       { timeoutMs: 5_000 },
     )
     expect(grid.rows).toEqual([['1', 'Ada']])
     expect((await driver.query('SELECT count(*) FROM filling', READ)).rows).toEqual([['0']])
-    expect(existsSync(`${file}-journal`)).toBe(false)
+    expect(existsSync(journal)).toBe(false)
   })
 
   it('stops someone’s statement when the driver is closed, and doesn’t wait for it', async () => {

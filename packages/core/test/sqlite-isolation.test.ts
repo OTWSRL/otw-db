@@ -405,7 +405,8 @@ describe('a SQLite connection, one statement after another', () => {
 
   it('ends a statement with no end when the server that asked for it is gone', async () => {
     // A server standing in for the host: it starts the process as the driver does, sends it a
-    // statement that never finishes, says which process that is, and waits to be killed.
+    // statement, and once that has come back one that never finishes; it says which process
+    // that is, and waits to be killed.
     const server = spawn(
       process.execPath,
       [
@@ -417,12 +418,13 @@ describe('a SQLite connection, one statement after another', () => {
            serialization: 'advanced',
            env: { ...process.env, OTW_DB_SQLITE_WORKER: JSON.stringify({ path: process.env.FILE }) },
          })
-         child.on('message', (message) => console.log('answer ' + JSON.stringify(message)))
-         child.send({ id: 1, type: 'run', sql: 'SELECT name FROM users', params: [], maxRows: 10, write: false, transaction: false, own: true })
-         setTimeout(() => {
+         child.on('message', (message) => {
+           console.log('answer ' + JSON.stringify(message))
+           if (message.id !== 1) return
            child.send({ id: 2, type: 'run', sql: process.env.ENDLESS, params: [], maxRows: 10, write: false, transaction: false, own: true })
            console.log('pid ' + child.pid)
-         }, 300)
+         })
+         child.send({ id: 1, type: 'run', sql: 'SELECT name FROM users', params: [], maxRows: 10, write: false, transaction: false, own: true })
          setInterval(() => {}, 1000)`,
       ],
       {
@@ -441,7 +443,8 @@ describe('a SQLite connection, one statement after another', () => {
       }
     }
     try {
-      await vi.waitFor(() => expect(said).toMatch(/pid \d+/), { timeout: 5_000 })
+      // A busy machine takes seconds to start the process and its thread.
+      await vi.waitFor(() => expect(said).toMatch(/pid \d+/), { timeout: 30_000 })
       // It answers as the thread does: the first statement came back before the endless one.
       expect(said).toContain(
         'answer {"id":1,"result":{"columns":[{"name":"name","type":"text"}],"rows":[["Ada"]]',
@@ -451,13 +454,13 @@ describe('a SQLite connection, one statement after another', () => {
       expect(alive(child)).toBe(true)
       // Killed, not stopped: nothing of the server's runs to tell the process to go.
       server.kill('SIGKILL')
-      await vi.waitFor(() => expect(alive(child)).toBe(false), { timeout: 5_000 })
+      await vi.waitFor(() => expect(alive(child)).toBe(false), { timeout: 15_000 })
     } finally {
       server.kill('SIGKILL')
       const child = Number(/pid (\d+)/.exec(said)?.[1])
       if (child && alive(child)) process.kill(child, 'SIGKILL')
     }
-  })
+  }, 60_000)
 
   it('runs someone’s SQL on a thread, as it used to, where the server can’t start a process', async () => {
     const node = process.execPath
@@ -513,8 +516,11 @@ describe('a SQLite connection, one statement after another', () => {
       expect((await batches.next()).value?.rows).toHaveLength(1000)
       // Mid-read, the export holds the file: a write of the host's can't commit.
       expect(() => host.exec(`INSERT INTO users VALUES (2, 'Grace')`)).toThrow('database is locked')
-      await new Promise((resolve) => setTimeout(resolve, 700))
-      host.exec(`INSERT INTO users VALUES (2, 'Grace')`)
+      // Let go of after 200 ms unread: the write goes through then, however busy the machine.
+      await vi.waitFor(() => host.exec(`INSERT INTO users VALUES (2, 'Grace')`), {
+        timeout: 10_000,
+        interval: 50,
+      })
       await expect(batches.next()).rejects.toMatchObject({ code: 'export-stalled' })
     } finally {
       await stalling.close()

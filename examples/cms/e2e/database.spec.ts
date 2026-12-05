@@ -237,10 +237,12 @@ test('imports an SQL file into MariaDB, hears of a long statement while it runs,
   await dialog.getByLabel('Database name, to confirm').fill('shop')
   await dialog.getByRole('button', { name: 'Import', exact: true }).click()
 
-  // Two of the server's lines about the sleeping statement, each seen while it still sleeps.
+  // Two of the server's lines about the sleeping statement, each seen while it still sleeps. They
+  // come every ten seconds by a timer, which Node may fire a millisecond early: 9.9 s, shown as
+  // the dialog shows times, never rounded up.
   const progress = dialog.getByRole('status', { name: 'Import progress' })
   const running = dialog.getByRole('status', { name: 'Statement running' })
-  await expect(running).toHaveText(/^Statement 2 has been running for 10(\.\d)? s\.$/, {
+  await expect(running).toHaveText(/^Statement 2 has been running for (9\.9|10(\.\d)?) s\.$/, {
     timeout: 15_000,
   })
   await expect(progress).toContainText('Statement 1 of 3')
@@ -250,7 +252,7 @@ test('imports an SQL file into MariaDB, hears of a long statement while it runs,
     'The browser’s Back was held: leaving this page ends the import.',
   )
   expect(page.url()).toBe(address)
-  await expect(running).toHaveText(/^Statement 2 has been running for 20(\.\d)? s\.$/, {
+  await expect(running).toHaveText(/^Statement 2 has been running for (19\.9|20(\.\d)?) s\.$/, {
     timeout: 15_000,
   })
   await expect(progress).toContainText('Statement 1 of 3')

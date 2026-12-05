@@ -356,7 +356,11 @@ export function Workspace({
           connection={connection}
           database={shownDatabase}
           onClose={() => setImporting(false)}
-          onImported={() => setRefreshKey((n) => n + 1)}
+          onImported={(imported) => {
+            // Shown where the file went, while it has a table: an empty database showed another.
+            setSchema(imported)
+            setRefreshKey((n) => n + 1)
+          }}
         />
       )}
       {quickOpen && tables && (

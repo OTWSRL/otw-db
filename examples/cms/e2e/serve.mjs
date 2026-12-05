@@ -5,7 +5,9 @@ import { rmSync } from 'node:fs'
 import { startMariaDb } from '../../../e2e/mariadb.mjs'
 
 rmSync(process.env.CMS_DATA_DIR, { recursive: true, force: true })
-const shop = await startMariaDb('shop', { shop: '' })
+// Beside it a database with a table, which comes first by name, as on a server with more than
+// one: the sidebar falls back to it while the connection's own is empty.
+const shop = await startMariaDb('shop', { shop: '', depot: 'CREATE TABLE crates (id INT)' })
 const next = spawn('npx', ['next', 'start', '-p', '3471'], {
   stdio: 'inherit',
   env: {

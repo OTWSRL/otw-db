@@ -49,8 +49,11 @@ export interface ImportDialogProps {
   connection: Connection
   /** The database the workspace shows: offered first, when a file can be imported into it. */
   database: string | null
-  /** After an import that ran: what the workspace shows is out of date. */
-  onImported(): void
+  /**
+   * After an import that ran, with the database it was run in: what the workspace shows is out
+   * of date, and that database is the one to show.
+   */
+  onImported(database: string): void
   onClose(): void
 }
 
@@ -559,7 +562,7 @@ export function ImportDialog({
     }
     unended.delete(connection.name)
     setPhase({ step: 'over', outcome, tookMs: now - feed.current.startedAt, waited })
-    onImported()
+    onImported(database)
     // What the options said of an import open elsewhere was said before this one opened.
     void reread(true)
   }

@@ -12,5 +12,8 @@ export default defineConfig({
     exclude: ['**/node_modules/**', 'e2e/**'],
     globalSetup: ['./test/databases.ts'],
     testTimeout: 15_000,
+    // A hook starts an embedded PostgreSQL (PGlite's WebAssembly) or opens servers' connections:
+    // on a busy CI runner, past the 10 seconds Vitest gives a hook by default.
+    hookTimeout: 30_000,
   },
 })

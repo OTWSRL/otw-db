@@ -1245,14 +1245,27 @@ function timed(text: string, size: number, maxStatement: number): { ms: number; 
   return { ms: performance.now() - started, count }
 }
 
+/**
+ * How long this machine takes to read plain INSERTs as long as `length`, at its fastest of three:
+ * the times below are counted in it, so that a busy machine (a CI runner, six to thirteen times
+ * slower than a laptop) has the same room as a fast one.
+ */
+function plainTime(length: number): number {
+  const insert = `INSERT INTO t VALUES ${Array<string>(400).fill("(1,'abc',NULL,3.14)").join(',')};\n`
+  const text = insert.repeat(Math.max(1, Math.round(length / insert.length)))
+  return Math.min(...[1, 2, 3].map(() => timed(text, 65_536, MAX).ms))
+}
+
 describe('the time reading takes', () => {
   it('grows with one long statement’s length, not its square', () => {
     // A row of megabytes comes in pieces of a few kilobytes: joined to the text again at each
-    // piece, 16 MB is copied a thousand times over.
+    // piece, 16 MB is copied a thousand times over. Measured: that takes 6.4 times as long as
+    // plain INSERTs of its length, and reading it as it should takes as long as they do.
     const statement = `INSERT INTO t VALUES ('${'x'.repeat(16_000_000)}')`
-    const { ms, count } = timed(`${statement};\nSELECT 1;`, 16_384, 32_000_000)
-    expect(count).toBe(2)
-    expect(ms).toBeLessThan(1_000)
+    const text = `${statement};\nSELECT 1;`
+    const runs = [1, 2].map(() => timed(text, 16_384, 32_000_000))
+    expect(runs[0]!.count).toBe(2)
+    expect(Math.min(...runs.map((run) => run.ms))).toBeLessThan(3 * plainTime(text.length))
   })
 
   it('joins a long statement to its text when it has doubled, not at every piece: counted', () => {
@@ -1284,10 +1297,12 @@ describe('the time reading takes', () => {
     const row = "(1,'it''s \\'quoted\\'; -- no comment','/* nor this */',NULL,3.14)"
     const insert = `INSERT INTO \`t\` VALUES ${Array<string>(400).fill(row).join(',')};\n`
     const text = insert.repeat(400)
+    const plain = plainTime(text.length)
     for (const size of [1_000, 65_536, text.length]) {
       const { ms, count } = timed(text, size, MAX)
       expect(count, `pieces of ${size}`).toBe(400)
-      expect(ms, `pieces of ${size}`).toBeLessThan(1_500)
+      // Measured: less than plain INSERTs of its length take.
+      expect(ms, `pieces of ${size}`).toBeLessThan(8 * plain)
     }
   })
 
@@ -1304,8 +1319,11 @@ describe('the time reading takes', () => {
     ['line comments', '-- x\n'.repeat(400_000)],
     ['block comments', '/**/'.repeat(500_000)],
   ])('is short for megabytes of %s', (_, text) => {
+    // Measured: at most 9.4 times as long as plain INSERTs of its length (a delimiter's first
+    // character, in pieces of 4 KiB); reading that grows with the square takes thousands of times.
+    const plain = plainTime(text.length)
     for (const size of [4_096, text.length]) {
-      expect(timed(text, size, 8_000_000).ms, `pieces of ${size}`).toBeLessThan(1_500)
+      expect(timed(text, size, 8_000_000).ms, `pieces of ${size}`).toBeLessThan(40 * plain)
     }
   })
 })

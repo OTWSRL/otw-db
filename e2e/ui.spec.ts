@@ -2125,16 +2125,24 @@ INSERT INTO customers VALUES (3, 'Edsger');
         if (this.size < 10_000_000 || !first) return stream.call(this)
         first = false
         const chunks = stream.call(this).getReader()
+        // Handed on 64 KiB at a time: how much the browser's own stream gives at once differs
+        // between systems, and on CI's Linux the file had all come before the cancel did.
+        let rest = new Uint8Array(0)
         return new ReadableStream<Uint8Array>({
           async pull(controller) {
             if (read.pulled >= 2_097_152) await held
-            const { done, value } = await chunks.read()
-            if (done) {
-              read.ended = true
-              return controller.close()
+            if (rest.byteLength === 0) {
+              const { done, value } = await chunks.read()
+              if (done) {
+                read.ended = true
+                return controller.close()
+              }
+              rest = value
             }
-            read.pulled += value.byteLength
-            controller.enqueue(value)
+            const piece = rest.slice(0, 65_536)
+            rest = rest.subarray(piece.byteLength)
+            read.pulled += piece.byteLength
+            controller.enqueue(piece)
           },
           cancel(reason) {
             read.cancelled = true

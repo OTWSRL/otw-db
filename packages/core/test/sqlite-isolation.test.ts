@@ -306,6 +306,7 @@ describe('a SQLite connection, one statement after another', () => {
 
   it('closes at once with statements still to run, runs none of them, and leaves the file whole', async () => {
     host.exec('CREATE TABLE filling (n INTEGER)')
+    const before = statSync(file).size
     const closing = sqliteDriver(`sqlite:${file}`)
     const settled = (query: Promise<unknown>) =>
       query.then(
@@ -326,7 +327,12 @@ describe('a SQLite connection, one statement after another', () => {
         }),
       ),
     )
-    await new Promise((resolve) => setTimeout(resolve, 500))
+    // Closed once the write has reached the file itself, as in the test of a stopped write above:
+    // after a fixed half second, a busy machine had not got that far.
+    await vi.waitFor(() => expect(statSync(file).size).toBeGreaterThan(before), {
+      timeout: 30_000,
+      interval: 10,
+    })
     const started = performance.now()
     await closing.close()
     expect(performance.now() - started).toBeLessThan(3_000)

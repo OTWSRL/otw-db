@@ -742,26 +742,28 @@ describe('the server’s other databases', () => {
     opened.push(driver)
     return driver
   }
+  // Making and dropping a database writes its files: on a busy machine, past the tests' 5 seconds.
+  const setup = { ...write, timeoutMs: 60_000 }
 
   beforeAll(async () => {
     for (const name of [ARCHIVE, ODD]) {
-      await db.query(`DROP DATABASE IF EXISTS ${quote(name)} WITH (FORCE)`, write)
-      await db.query(`CREATE DATABASE ${quote(name)}`, write)
+      await db.query(`DROP DATABASE IF EXISTS ${quote(name)} WITH (FORCE)`, setup)
+      await db.query(`CREATE DATABASE ${quote(name)}`, setup)
     }
-    await db.query(`DROP ROLE IF EXISTS ${GUEST}`, write)
-    await db.query(`CREATE ROLE ${GUEST} LOGIN PASSWORD 'guest'`, write)
-    await db.query(`REVOKE CONNECT ON DATABASE ${ARCHIVE} FROM PUBLIC`, write)
+    await db.query(`DROP ROLE IF EXISTS ${GUEST}`, setup)
+    await db.query(`CREATE ROLE ${GUEST} LOGIN PASSWORD 'guest'`, setup)
+    await db.query(`REVOKE CONNECT ON DATABASE ${ARCHIVE} FROM PUBLIC`, setup)
     const archive = at(ARCHIVE)
-    await archive.query('CREATE TABLE public.notes (id integer PRIMARY KEY, body text)', write)
-    await archive.query("INSERT INTO public.notes VALUES (1, 'kept in the archive')", write)
+    await archive.query('CREATE TABLE public.notes (id integer PRIMARY KEY, body text)', setup)
+    await archive.query("INSERT INTO public.notes VALUES (1, 'kept in the archive')", setup)
   })
 
   afterAll(async () => {
     await Promise.all(opened.map((d) => d.close()))
     for (const name of [ARCHIVE, ODD]) {
-      await db.query(`DROP DATABASE IF EXISTS ${quote(name)} WITH (FORCE)`, write)
+      await db.query(`DROP DATABASE IF EXISTS ${quote(name)} WITH (FORCE)`, setup)
     }
-    await db.query(`DROP ROLE IF EXISTS ${GUEST}`, write)
+    await db.query(`DROP ROLE IF EXISTS ${GUEST}`, setup)
   })
 
   it('lists the databases its login may open, by name, with the one it opened', async () => {

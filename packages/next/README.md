@@ -84,6 +84,22 @@ This package brings `pg` and `pg-cursor` and imports them where Next's file trac
 they're in the deployed function. MySQL and MariaDB work where the whole of `node_modules` is
 deployed (`next start` on a server), not yet in a Vercel function.
 
+## Importing SQL
+
+Import SQL, in the toolbar of a MySQL or MariaDB connection, runs `.sql` and `.sql.gz` files. It
+needs:
+
+- `mysql2` installed in the app, and `DB_ADMIN_<NAME>_ACCESS=write` on the connection;
+- one server process that stays up: `next start` on a server or in a container. An import's
+  connection is in that process's memory, so it doesn't work on Vercel or any host that runs the
+  route on several instances: a request that reaches another one finds no such import;
+- behind nginx or another proxy, room for a request of 4 MB, or the browser sends smaller ones.
+  The [guide](https://github.com/OTWSRL/otw-db#importing-sql) has the rest.
+
+Everyone who signs in with the password is one viewer, `password`: they share the one import a
+viewer has open on a connection, and any of them can end it, but only the window that started it
+can go on with it. Users listed in `DB_ADMIN_USERS` each have their own.
+
 `createDbRoute(options)` also takes `basePath` (with next.config's `basePath` in front, as the
 browser has it), `connections`, and what `createDbAdmin` takes: `audit`, `limits`, `origins`,
-`backups`.
+`backups`, `imports`.

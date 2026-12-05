@@ -5,6 +5,7 @@ import { join } from 'node:path'
 import { pipeline } from 'node:stream/promises'
 import { Readable } from 'node:stream'
 import { createGzip } from 'node:zlib'
+import { megabytes, readBytes } from '../body.ts'
 import { DbAdminError, QueryError } from '../errors.ts'
 import type { Access, AuditEvent, ConnectionConfig, Driver, Session, Viewer } from '../types.ts'
 import {
@@ -248,7 +249,7 @@ export async function chunk(ctx: BackupContext, request: Request): Promise<{ rec
   mayRestore(ctx)
   const params = new URL(request.url).searchParams
   const seq = Number(params.get('seq'))
-  const data = await bytes(request, staging.CHUNK_BYTES)
+  const data = await readBytes(request, staging.CHUNK_BYTES, 'A piece of an upload')
   if (!data.byteLength) throw bad('The piece is empty.')
   await write(ctx, async (s) => {
     const upload = await staging.findUpload(s, String(params.get('upload')), ctx.viewer.id)
@@ -535,34 +536,6 @@ function headerOf(value: unknown): BackupHeader {
   return readHeader(`${HEADER_PREFIX}${JSON.stringify(value)}`)
 }
 
-/** The request's body, refused past `max` bytes. */
-async function bytes(request: Request, max: number): Promise<Uint8Array> {
-  const tooBig = () =>
-    new DbAdminError(`A piece of an upload is ${megabytes(max)} at most.`, 413, 'too-large')
-  if (Number(request.headers.get('content-length') ?? 0) > max) throw tooBig()
-  const reader = request.body?.getReader()
-  if (!reader) return new Uint8Array()
-  const parts: Uint8Array[] = []
-  let size = 0
-  for (;;) {
-    const { done, value } = await reader.read()
-    if (done) break
-    size += value.byteLength
-    if (size > max) {
-      await reader.cancel()
-      throw tooBig()
-    }
-    parts.push(value)
-  }
-  const all = new Uint8Array(size)
-  let at = 0
-  for (const part of parts) {
-    all.set(part, at)
-    at += part.byteLength
-  }
-  return all
-}
-
 async function gzipAll(pieces: AsyncIterable<string>): Promise<Buffer> {
   const gzip = createGzip()
   const out: Buffer[] = []
@@ -600,10 +573,6 @@ function file(body: ReadableStream<Uint8Array>, name: string, type: string): Res
       'x-content-type-options': 'nosniff',
     },
   })
-}
-
-function megabytes(bytes: number): string {
-  return `${(bytes / 1_048_576).toLocaleString('en', { maximumFractionDigits: 1 })} MB`
 }
 
 function bad(message: string): DbAdminError {

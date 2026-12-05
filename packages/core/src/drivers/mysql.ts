@@ -1,5 +1,4 @@
 import type { Connection as CallbackConnection } from 'mysql2'
-import type * as MySqlModule from 'mysql2/promise'
 import type {
   ConnectionOptions,
   FieldPacket,
@@ -8,6 +7,17 @@ import type {
   PoolOptions,
 } from 'mysql2/promise'
 import { ConnectionError, DbAdminError, QueryError } from '../errors.ts'
+// What is written in mysql2's types and shared with an import's connection is kept there: this
+// file's exports are the package's, and their declarations must not name mysql2.
+import {
+  connectionOptions,
+  interrupted,
+  isRefusal,
+  killQuery,
+  loadMySql,
+  watchStatement,
+  type MySql,
+} from './mysql-connection.ts'
 import { refuseBeyondReadingMysql } from './read-only.ts'
 import type {
   ApplyResult,
@@ -16,6 +26,7 @@ import type {
   Column,
   Driver,
   ExportColumn,
+  Importer,
   QueryOptions,
   QueryResult,
   ResultSet,
@@ -36,28 +47,6 @@ import {
   type Dialect,
 } from './sql.ts'
 
-type MySql = typeof MySqlModule
-
-let module: Promise<MySql> | undefined
-
-/** mysql2, imported on the first MySQL connection, so other hosts never load it. */
-function loadMySql(): Promise<MySql> {
-  // Imported where the host runs, not bundled (see postgres.ts).
-  module ??= import(/* webpackIgnore: true */ /* turbopackIgnore: true */ 'mysql2/promise').then(
-    // CommonJS: its exports arrive as the default.
-    (m) => (m as unknown as { default?: MySql }).default ?? (m as unknown as MySql),
-    (error: unknown) => {
-      module = undefined
-      throw new DbAdminError(
-        `MySQL and MariaDB connections need the mysql2 package: npm install mysql2 (${(error as Error).message})`,
-        500,
-        'driver-missing',
-      )
-    },
-  )
-  return module
-}
-
 /** A name in backticks, so any name is taken as a name and never as SQL. */
 export function backtick(identifier: string): string {
   if (typeof identifier !== 'string' || !identifier || identifier.includes('\0')) {
@@ -77,7 +66,7 @@ export function mysqlLiteral(value: string | null): string {
  * it's safe whatever sql_mode says about backslashes; a coercible literal, it takes the column's
  * collation in comparisons.
  */
-function hexLiteral(value: string | null): string {
+export function hexLiteral(value: string | null): string {
   if (value === null) return 'NULL'
   return value === '' ? "''" : `_utf8mb4 X'${Buffer.from(value, 'utf8').toString('hex')}'`
 }
@@ -196,26 +185,33 @@ export function mysqlDriver(url: string): Driver {
   return new MySqlDriver(url)
 }
 
+/** The product and its version, from what VERSION() says: `11.4.2-MariaDB-ubu2404` is MariaDB 11.4.2. */
+export function serverOf(version: string): Pick<ServerInfo, 'product' | 'version'> {
+  return {
+    product: /mariadb/i.test(version) ? 'MariaDB' : 'MySQL',
+    version: /^\d+(\.\d+)*/.exec(version)?.[0] ?? version,
+  }
+}
+
 class MySqlDriver implements Driver {
   readonly kind = 'mysql'
   readonly capabilities: Capabilities = { schemas: true, transactionalDdl: false, cancel: true }
   readonly sql = sqlDialect
+  /** As given: an import's connection takes its own choice of the URL's options. */
+  readonly #url: string
   /** One connection's settings: the pool's, and the one that carries KILL QUERY. */
   readonly #single: ConnectionOptions
   readonly #config: PoolOptions
   #pool: Promise<{ pool: Pool; mysql: MySql }> | undefined
+  /** The imports whose connections are open: nobody else would end them at `close()`. */
+  readonly #importers = new Set<Importer>()
+  /** Those still opening: `close()` waits for each, and ends it with the others once it is open. */
+  readonly #opening = new Set<Promise<unknown>>()
+  #closed = false
 
   constructor(url: string) {
-    // mysql2 reads mysql:// addresses; mariadb:// is the same thing.
-    const address = url.replace(/^mariadb:/i, 'mysql:')
-    this.#single = {
-      uri: address,
-      // One statement a query: `COMMIT; DROP …` is a syntax error.
-      multipleStatements: false,
-      // Rows matched, not rows changed: an update to the same value still counts its row.
-      flags: ['FOUND_ROWS', '-LOCAL_FILES'],
-      connectAttributes: { program_name: 'otw-db' },
-    }
+    this.#url = url
+    this.#single = connectionOptions(url)
     this.#config = { ...this.#single, connectionLimit: 3, maxIdle: 3, idleTimeout: 10_000 }
   }
 
@@ -249,32 +245,22 @@ class MySqlDriver implements Driver {
     sql: string,
     { timeoutMs, signal }: { timeoutMs: number; signal?: AbortSignal },
   ): Promise<{ rows: (string | null)[][]; fields: FieldPacket[]; affected: number | null }> {
-    let stopped: 'timeout' | 'cancel' | null = null
-    let giveUp: NodeJS.Timeout | undefined
-    let abandon!: (error: Error) => void
-    const abandoned = new Promise<never>((_, reject) => (abandon = reject))
-    const stop = (why: 'timeout' | 'cancel') => {
-      if (stopped) return
-      stopped = why
-      void this.#kill(mysql, connection.threadId)
-      // KILL QUERY needs a connection of its own, which a server at its limit refuses, and some
-      // proxies never pass it on: the statement would run on, and the request wait with it.
-      // Closing its connection ends the wait whatever the server does.
-      giveUp = setTimeout(() => {
-        connection.destroy()
-        abandon(interrupted(why, timeoutMs))
-      }, KILL_GRACE_MS)
-    }
-    const timer = setTimeout(() => stop('timeout'), timeoutMs)
-    const abort = () => stop('cancel')
-    signal?.addEventListener('abort', abort, { once: true })
+    // Refused here, with nothing sent, if `signal` has already aborted.
+    const watch = watchStatement(connection, {
+      timeoutMs,
+      graceMs: KILL_GRACE_MS,
+      kill: (threadId) => killQuery(mysql, this.#single, threadId),
+      ...(signal ? { signal } : {}),
+    })
     try {
-      if (signal?.aborted) throw new DbAdminError('The query was canceled.', 409, 'canceled')
       const running = connection.query({ sql, rowsAsArray: true, typeCast: asBytes })
       // Abandoned, it fails later with its connection gone: nobody is left to hear that.
       running.catch(() => {})
+      const abandoned = watch.abandoned.then((why) => {
+        throw interrupted(why, timeoutMs)
+      })
       const [result, fields] = await Promise.race([running, abandoned])
-      if (stopped) throw interrupted(stopped, timeoutMs)
+      if (watch.stopped) throw interrupted(watch.stopped, timeoutMs)
       if (!Array.isArray(result)) {
         return { rows: [], fields: [], affected: (result as { affectedRows: number }).affectedRows }
       }
@@ -285,38 +271,17 @@ class MySqlDriver implements Driver {
         affected: null,
       }
     } catch (error) {
-      if (stopped && !(error instanceof DbAdminError)) throw interrupted(stopped, timeoutMs)
+      if (watch.stopped && !(error instanceof DbAdminError)) {
+        throw interrupted(watch.stopped, timeoutMs)
+      }
       throw error
     } finally {
-      clearTimeout(timer)
-      clearTimeout(giveUp)
-      signal?.removeEventListener('abort', abort)
-    }
-  }
-
-  /** KILL QUERY on a connection of its own: the busy one can't take it. You may kill your own. */
-  async #kill(mysql: MySql, threadId: number): Promise<void> {
-    try {
-      const killer = await mysql.createConnection(this.#single)
-      try {
-        await killer.query(`KILL QUERY ${whole(threadId)}`)
-      } finally {
-        await killer.end()
-      }
-    } catch (error) {
-      console.error('otw-db: could not stop a MySQL query', error)
+      watch.end()
     }
   }
 
   async #catalog(sql: string): Promise<(string | null)[][]> {
-    const { connection, mysql } = await this.#connect()
-    try {
-      return (await this.#run(connection, mysql, sql, { timeoutMs: 30_000 })).rows
-    } catch (error) {
-      throw toError(error)
-    } finally {
-      connection.release()
-    }
+    return (await this.#pooled(sql, { timeoutMs: 30_000 })).rows
   }
 
   async tables(): Promise<TableSummary[]> {
@@ -481,12 +446,7 @@ class MySqlDriver implements Driver {
     const [[version, database, user]] = (await this.#catalog(
       'SELECT VERSION(), DATABASE(), CURRENT_USER()',
     )) as [[string, string | null, string]]
-    return {
-      product: /mariadb/i.test(version) ? 'MariaDB' : 'MySQL',
-      version: /^\d+(\.\d+)*/.exec(version)?.[0] ?? version,
-      database: database ?? '',
-      user,
-    }
+    return { ...serverOf(version), database: database ?? '', user }
   }
 
   /**
@@ -587,7 +547,7 @@ class MySqlDriver implements Driver {
       () => {
         if (!listening || silent || performance.now() - heard <= timeoutMs) return
         silent = true
-        void this.#kill(mysql, connection.threadId)
+        void killQuery(mysql, this.#single, connection.threadId)
         // Where KILL QUERY can't reach it, its connection goes instead.
         setTimeout(() => connection.destroy(), KILL_GRACE_MS).unref()
       },
@@ -628,10 +588,50 @@ class MySqlDriver implements Driver {
     }
   }
 
+  /**
+   * A connection for one import, open until its `end()`, or this driver's `close()`. The code
+   * for it is loaded with the first.
+   */
+  importer(options: { idleMs?: number } = {}): Promise<Importer> {
+    const opening = this.#import(options)
+    // What it fails of is its caller's to hear; `close()` only waits for it to be over.
+    const over: Promise<unknown> = opening.catch(() => {}).finally(() => this.#opening.delete(over))
+    this.#opening.add(over)
+    return opening
+  }
+
+  async #import(options: { idleMs?: number }): Promise<Importer> {
+    this.#refuseClosed()
+    const mysql = await loadMySql()
+    const { openImporter } = await import('./mysql-import.ts')
+    // Forgotten when its connection has gone, which it may before it has opened.
+    const open: { importer?: Importer } = {}
+    const forget = () => void (open.importer && this.#importers.delete(open.importer))
+    const importer = await openImporter(mysql, this.#url, { ...options, closed: forget })
+    open.importer = importer
+    this.#importers.add(importer)
+    // Closed while this one opened: `close()` is waiting for it, and ends it with the others.
+    this.#refuseClosed()
+    return importer
+  }
+
+  /** An import holds its connection for as long as it likes: none opens on a driver let go. */
+  #refuseClosed(): void {
+    if (this.#closed) throw new ConnectionError('This connection to MySQL was closed. Try again.')
+  }
+
   async close(): Promise<void> {
+    this.#closed = true
     const opened = this.#pool
     this.#pool = undefined
-    if (opened) await (await opened).pool.end()
+    try {
+      // One that is still opening has a connection nobody here knows of yet: it is waited
+      // for, and ended with the others. Until then this driver is not closed.
+      await Promise.all([...this.#opening])
+      await Promise.all([...this.#importers].map((importer) => importer.end()))
+    } finally {
+      if (opened) await (await opened).pool.end()
+    }
   }
 }
 
@@ -695,25 +695,14 @@ function stripComments(sql: string): string {
   return sql.replace(/^(\s|--[^\n]*\n|\/\*[\s\S]*?\*\/|#[^\n]*\n)*/, '')
 }
 
-function interrupted(why: 'timeout' | 'cancel', timeoutMs: number): DbAdminError {
-  return why === 'cancel'
-    ? new DbAdminError('The query was canceled.', 409, 'canceled')
-    : new QueryError(`The statement ran past its ${timeoutMs} ms limit and was stopped.`, '70100')
-}
-
 /** mysql2's errors as the API's: the server's refusals are the statement's, the rest the connection's. */
-function toError(error: unknown): Error {
+export function toError(error: unknown): Error {
   if (error instanceof DbAdminError) return error
-  const e = error as {
-    message?: string
-    sqlMessage?: string
-    sqlState?: string
-    errno?: number
-    fatal?: boolean
+  if (isRefusal(error)) {
+    const { sqlMessage, sqlState, errno } = error
+    const code = errno === INTERRUPTED ? '70100' : sqlState
+    return new QueryError(sqlMessage, code, Number.isInteger(errno) ? { errno } : {})
   }
-  if (e?.sqlMessage && !e.fatal) {
-    const code = e.errno === INTERRUPTED ? '70100' : e.sqlState
-    return new QueryError(e.sqlMessage, code)
-  }
-  return new ConnectionError(`The MySQL connection failed: ${e?.message ?? String(error)}`)
+  const message = (error as { message?: string } | null)?.message
+  return new ConnectionError(`The MySQL connection failed: ${message ?? String(error)}`)
 }

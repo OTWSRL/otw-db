@@ -25,8 +25,22 @@ Measured on a site built from npm with OTW CMS 1.11, once without the plugin and
 | Time per request            | 3.1 to 5.3 ms      | 3.1 to 5.3 ms   | Within 0.1 ms either way: not measurable |
 | The server's memory, unused | 47.9 MB            | 48.4 MB         | 0.5 MB                                   |
 
-The Database screen itself downloads 104 KB the first time (the app's script and stylesheet,
-compressed) and the SQL editor's 131 KB when the first editor opens; browsers keep both a year. The
-server loads the tool on the first request to it, and holds about 4 MB for it from then on.
+The Database screen itself downloads 104 KB the first time (the app's script, 99 KB compressed, and
+its stylesheet, 4 KB), the SQL editor's 131 KB when the first editor opens, and the Import SQL
+dialog's 29 KB when that first opens; browsers keep all three a year. The server loads the tool on
+the first request to it, and holds about 4 MB for it from then on; the code that imports loads
+with the first import.
+
+## Importing SQL
+
+A MySQL or MariaDB connection (`DB_ADMIN_<NAME>_URL`, with `DB_ADMIN_<NAME>_ACCESS=write` and
+`mysql2` installed in the site) has Import SQL in its toolbar, for `.sql` and `.sql.gz` files. The
+site's own database is PostgreSQL, which has Back up and restore instead.
+
+An import's connection is held by the site's server process, so the site must run as one: a
+server or a container, not serverless functions. The CMS builds the plugin's handler again when
+settings change, and an import that is open is still found afterwards. Each administrator's
+import is their own, and they can end it from another window too. Behind nginx or another proxy,
+see [Importing SQL](https://github.com/OTWSRL/otw-db#importing-sql) in the guide.
 
 The whole guide: [github.com/OTWSRL/otw-db](https://github.com/OTWSRL/otw-db#readme).

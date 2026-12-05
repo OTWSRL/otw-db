@@ -164,6 +164,7 @@ describe('createDbAdmin', () => {
           cancel: true,
           databases: false,
           backup: false,
+          import: false,
         },
       },
       expect.objectContaining({ name: 'reports', access: 'read', tag: null }),

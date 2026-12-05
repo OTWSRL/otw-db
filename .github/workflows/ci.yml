@@ -127,8 +127,18 @@ jobs:
         options: >-
           --health-cmd "pg_isready -U postgres" --health-interval 2s --health-timeout 5s
           --health-retries 30
+      # What SQL files are imported into, by the standalone server's suite and the CMS plugin's.
+      mariadb:
+        image: mariadb:11.4
+        env:
+          MARIADB_ROOT_PASSWORD: e2e
+        ports: ['3306:3306']
+        options: >-
+          --health-cmd "healthcheck.sh --connect --innodb_initialized" --health-interval 3s
+          --health-timeout 5s --health-retries 40
     env:
       E2E_POSTGRES_URL: postgres://postgres:e2e@127.0.0.1:5432/postgres
+      E2E_MARIADB_URL: mariadb://root:e2e@127.0.0.1:3306/
     steps:
       - uses: actions/checkout@v5
         with:

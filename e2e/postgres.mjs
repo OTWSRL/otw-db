@@ -47,7 +47,7 @@ export async function startPostgres(seed, databases = {}) {
       const { execFileSync } = require('node:child_process')
       setInterval(() => {
         try { process.kill(${process.pid}, 0) } catch {
-          try { execFileSync('docker', ['rm', '-f', ${JSON.stringify(name)}], { stdio: 'ignore' }) } catch {}
+          try { execFileSync('docker', ['rm', '-f', '-v', ${JSON.stringify(name)}], { stdio: 'ignore' }) } catch {}
           process.exit(0)
         }
       }, 500)`

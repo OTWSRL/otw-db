@@ -22,6 +22,8 @@ export class QueryError extends DbAdminError {
       position?: number
       detail?: string
       hint?: string
+      /** The server's own number for the error, such as MySQL's 1064 for a syntax error. */
+      errno?: number
     } = {},
   ) {
     super(message, 400, 'query-failed')

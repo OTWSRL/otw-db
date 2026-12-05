@@ -18,4 +18,42 @@ export const dbAdmin = createDbAdmin({
 })
 ```
 
+## Importing SQL
+
+A MySQL or MariaDB connection with `write` access takes `.sql` and `.sql.gz` files from the
+toolbar's Import SQL. The browser reads and splits the file; the server holds one connection for
+each import, in the memory of one process, and keeps nothing of the file beyond the batch it's
+running. So it needs a server that stays up and is the only instance: the
+[guide](https://github.com/OTWSRL/otw-db#importing-sql) says what an import does, what it can't
+undo and what a proxy in front of it needs.
+
+`createDbAdmin` takes `imports`, each a whole number from 1 to 2,147,483,647:
+
+| Option                       | Default    | What                                                                                     |
+| ---------------------------- | ---------- | ---------------------------------------------------------------------------------------- |
+| `imports.statementTimeoutMs` | 30 minutes | How long one statement of a file may run, before it's stopped                            |
+| `imports.idleMs`             | 5 minutes  | How long an import stays open with no request for it, before it's closed                 |
+| `imports.pauseMs`            | 2 minutes  | How long the choice after a failed statement or a pause has, before the import is closed |
+| `imports.perDriver`          | 2          | Imports open at once on one connection, all viewers together; a viewer has one           |
+
+What else it adds for a host:
+
+- **Capability:** a connection's `capabilities.import` is true where its driver has `importer()`,
+  as the MySQL driver does. A driver of your own offers imports by having one (`Importer`).
+- **Audit:** `AuditEvent.action` can be `import`, and such an event says which part of an import
+  it is in `import` (`ImportAudit`): its `start` with the file, each `batch` before and after it
+  runs, its `end` with why. A `switch` over every action needs the new case. A batch's event has
+  its statements, each whole but an `INSERT` or `REPLACE` of nothing but rows of plain values that
+  is longer than 1,024 characters, so a file's `CREATE USER` with its password and its short
+  `INSERT`s go where `audit` sends them: the server's own output unless you give a function, or
+  `audit: false`.
+- **Errors:** a MySQL error has the server's number, as `QueryError`'s `details.errno` and as
+  `error.errno` in the API's answer: 1062 for a duplicate key, say.
+- **`@otwdesign/db-core/import`:** what the browser app shares with the server, with nothing from
+  Node in it: a batch's format (`encodeFrames`, `decodeFrames`, `batchNumbers`, `batchLast`), the
+  protocol's limits (`IMPORT_BATCH_BYTES`…) and its types.
+
+A MySQL connection runs one statement a query, whatever its URL says: `?multipleStatements=true`
+has no effect, in the SQL editor too.
+
 The whole guide: [github.com/OTWSRL/otw-db](https://github.com/OTWSRL/otw-db#readme).

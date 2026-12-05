@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useReducer, useState } from 'react'
+import { useCallback, useEffect, useMemo, useReducer, useRef, useState } from 'react'
 import { storageScope } from '../address.ts'
 import type { Api, ApiError, Connection, ServerInfo, TableSummary } from '../api.ts'
 import { loadHistory } from '../history.ts'
@@ -12,6 +12,7 @@ import {
 } from './context.ts'
 import { BackupDialog } from './BackupDialog.tsx'
 import { DatabasePicker } from './DatabasePicker.tsx'
+import { ImportOnDemand } from './ImportOnDemand.tsx'
 import { ConsolePanel, RowPanel, TabBar, ToolButton } from './Panels.tsx'
 import { QueryTab } from './QueryTab.tsx'
 import { QuickOpen } from './QuickOpen.tsx'
@@ -24,6 +25,20 @@ export function firstSchema(tables: readonly TableSummary[], database: string): 
   if (database && schemas.has(database)) return database
   if (schemas.has('public')) return 'public'
   return tables[0]?.schema ?? 'public'
+}
+
+/**
+ * The schema the sidebar shows once the tables were read: the one it showed, while that still
+ * has a table, else the first to show. A database that was empty had no schema of its own to
+ * show, and has one once an import has made its first table.
+ */
+export function schemaShown(
+  shown: string | null,
+  tables: readonly TableSummary[],
+  database: string,
+): string {
+  if (shown !== null && tables.some((t) => t.schema === shown)) return shown
+  return firstSchema(tables, database)
 }
 
 const MAC = typeof navigator !== 'undefined' && /Mac|iPhone|iPad/.test(navigator.platform)
@@ -51,6 +66,7 @@ export function Workspace({
   const scope = storageScope(connection.name, database)
   const others = connection.capabilities?.databases === true
   const backups = connection.capabilities?.backup === true
+  const imports = connection.capabilities?.import === true
   const [info, setInfo] = useState<ServerInfo | null>(null)
   const [tables, setTables] = useState<TableSummary[] | null>(null)
   const [error, setError] = useState<ApiError | null>(null)
@@ -64,9 +80,13 @@ export function Workspace({
   const [quickOpen, setQuickOpen] = useState(false)
   const [picking, setPicking] = useState(false)
   const [backingUp, setBackingUp] = useState(false)
+  const [importing, setImporting] = useState(false)
   const [refreshKey, setRefreshKey] = useState(0)
   const [filterKey, setFilterKey] = useState(0)
   const [history, setHistory] = useState(() => loadHistory(scope))
+  const frame = useRef<HTMLDivElement>(null)
+  /** What had the focus when Import SQL was opened. */
+  const importOpener = useRef<HTMLElement | null>(null)
 
   useEffect(() => {
     saveTabs(scope, tabs)
@@ -81,7 +101,7 @@ export function Workspace({
         setTables(t)
         setError(null)
         // The database connected to (MySQL), else public, where psql's search path starts.
-        setSchema((s) => s ?? firstSchema(t, i.database))
+        setSchema((s) => schemaShown(s, t, i.database))
       },
       (e: unknown) => current && setError(e as ApiError),
     )
@@ -89,6 +109,22 @@ export function Workspace({
       current = false
     }
   }, [api, connection.name, refreshKey])
+
+  const openImport = () => {
+    // In a shadow root the document's active element is the host: ask the root itself.
+    const root = (frame.current?.getRootNode() ?? document) as Document | ShadowRoot
+    importOpener.current = root.activeElement as HTMLElement | null
+    setImporting(true)
+  }
+
+  useEffect(() => {
+    // The workspace takes no focus while the import dialog is over it (`inert`, below), so what
+    // the dialog shows first can't hand the focus back through it to what it shows next. It
+    // goes back from here, once the workspace takes it again.
+    if (importing) return
+    importOpener.current?.focus()
+    importOpener.current = null
+  }, [importing])
 
   const log = useCallback(
     (entry: Omit<LogEntry, 'at'>) =>
@@ -99,7 +135,8 @@ export function Workspace({
 
   useEffect(() => {
     function onKey(event: KeyboardEvent) {
-      if (event.defaultPrevented) return
+      // An import can't be left by a shortcut: opening another database would end it unseen.
+      if (event.defaultPrevented || importing) return
       const mod = MAC ? event.metaKey : event.ctrlKey
       const key = event.key.toLowerCase()
       const handled = (() => {
@@ -120,7 +157,7 @@ export function Workspace({
     }
     window.addEventListener('keydown', onKey)
     return () => window.removeEventListener('keydown', onKey)
-  }, [activeTab, others])
+  }, [activeTab, others, importing])
 
   const value = useMemo<WorkspaceValue>(
     () => ({ api, connection, scope, log, showRow: setRow, refreshKey, filterKey }),
@@ -144,7 +181,11 @@ export function Workspace({
 
   return (
     <WorkspaceContext.Provider value={value}>
-      <div className="workspace">
+      {/*
+        Nothing behind the import dialog is reached while it is open, by Tab or from the browser's
+        own bar: Connections there takes the workspace away, and an open import with it.
+      */}
+      <div ref={frame} className="workspace" inert={importing}>
         <header className="toolbar">
           <div className="toolbar-group">
             <ToolButton
@@ -199,6 +240,7 @@ export function Workspace({
                 onClick={() => setBackingUp(true)}
               />
             )}
+            {imports && <ToolButton icon="import" label="Import SQL" onClick={openImport} />}
             <ToolButton
               icon="sql"
               label="New SQL editor"
@@ -306,6 +348,15 @@ export function Workspace({
           connection={connection}
           onClose={() => setBackingUp(false)}
           onRestored={() => setRefreshKey((n) => n + 1)}
+        />
+      )}
+      {importing && (
+        <ImportOnDemand
+          api={api}
+          connection={connection}
+          database={shownDatabase}
+          onClose={() => setImporting(false)}
+          onImported={() => setRefreshKey((n) => n + 1)}
         />
       )}
       {quickOpen && tables && (

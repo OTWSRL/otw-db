@@ -207,6 +207,137 @@ test('backs up the site’s embedded database, and keeps restoring for write acc
   ).toBeVisible()
 })
 
+// An import's answer is lines the server writes as it goes, one every ten seconds while a
+// statement runs. A host that held the answer back until its end would show none of them, and a
+// proxy in front of it would call a long statement a dead request. The site's own router has the
+// browser's history here: a step back is held under it too, and the import runs on.
+test('imports an SQL file into MariaDB, hears of a long statement while it runs, and stays through the browser’s Back', async ({
+  page,
+}) => {
+  test.setTimeout(90_000)
+  const table = `slow_${Date.now().toString(36)}`
+  await signIn(page)
+  await page
+    .getByRole('navigation', { name: 'Main menu' })
+    .getByRole('link', { name: 'Database' })
+    .click()
+  await app(page).getByRole('button', { name: 'Shop', exact: true }).click()
+  await expect(app(page).getByLabel('Connection', { exact: true })).toContainText(/MariaDB 11\.4/)
+
+  await app(page).getByRole('button', { name: 'Import SQL' }).click()
+  const dialog = app(page).getByRole('dialog', { name: 'Import SQL' })
+  await dialog.getByLabel('SQL file').setInputFiles({
+    name: 'slow.sql',
+    mimeType: 'application/sql',
+    buffer: Buffer.from(
+      `CREATE TABLE ${table} (id INT PRIMARY KEY);\nDO SLEEP(25);\nINSERT INTO ${table} VALUES (1), (2);\n`,
+    ),
+  })
+  await dialog.getByRole('button', { name: 'Check file' }).click()
+  await dialog.getByLabel('Database name, to confirm').fill('shop')
+  await dialog.getByRole('button', { name: 'Import', exact: true }).click()
+
+  // Two of the server's lines about the sleeping statement, each seen while it still sleeps.
+  const progress = dialog.getByRole('status', { name: 'Import progress' })
+  const running = dialog.getByRole('status', { name: 'Statement running' })
+  await expect(running).toHaveText(/^Statement 2 has been running for 10(\.\d)? s\.$/, {
+    timeout: 15_000,
+  })
+  await expect(progress).toContainText('Statement 1 of 3')
+  const address = page.url()
+  await page.evaluate(() => history.back())
+  await expect(dialog.getByRole('status', { name: 'Page kept' })).toContainText(
+    'The browser’s Back was held: leaving this page ends the import.',
+  )
+  expect(page.url()).toBe(address)
+  await expect(running).toHaveText(/^Statement 2 has been running for 20(\.\d)? s\.$/, {
+    timeout: 15_000,
+  })
+  await expect(progress).toContainText('Statement 1 of 3')
+  await expect(dialog.getByRole('status').filter({ hasText: 'Imported' })).toHaveText(
+    /^Imported 3 statements in 2\d(\.\d)? s: 2 rows changed, 0 warnings\.$/,
+    { timeout: 15_000 },
+  )
+  await dialog.getByRole('button', { name: 'Close' }).click()
+  await app(page)
+    .getByRole('button', { name: new RegExp(`^${table}`) })
+    .click()
+  await expect(app(page).getByRole('grid', { name: `shop.${table}` })).toBeVisible()
+})
+
+// In the admin the app is an element whose shadow root holds it, between the admin's own menu
+// and links: the document sees the element alone as having the focus. While an import runs,
+// Tab and Shift+Tab go round inside the dialog, never out to the admin's links around the app,
+// nor to the workspace behind the dialog, which takes no focus then.
+test('keeps the keys inside the import dialog while an import runs, in the admin’s page', async ({
+  page,
+}) => {
+  test.setTimeout(60_000)
+  const table = `keys_${Date.now().toString(36)}`
+  await signIn(page)
+  await page
+    .getByRole('navigation', { name: 'Main menu' })
+    .getByRole('link', { name: 'Database' })
+    .click()
+  await app(page).getByRole('button', { name: 'Shop', exact: true }).click()
+  await expect(app(page).getByLabel('Connection', { exact: true })).toContainText(/MariaDB 11\.4/)
+  // What Tab would reach of the admin's own: links before the app and after it.
+  expect(
+    await page.evaluate(
+      () => [...document.querySelectorAll('a[href]')].filter((a) => a.checkVisibility()).length,
+    ),
+  ).toBeGreaterThan(0)
+
+  await app(page).getByRole('button', { name: 'Import SQL' }).click()
+  const dialog = app(page).getByRole('dialog', { name: 'Import SQL' })
+  await dialog.getByLabel('SQL file').setInputFiles({
+    name: 'keys.sql',
+    mimeType: 'application/sql',
+    // A sleep far longer than the test takes: every key below is pressed while it runs.
+    buffer: Buffer.from(`CREATE TABLE ${table} (id INT PRIMARY KEY);\nDO SLEEP(60);\n`),
+  })
+  await dialog.getByRole('button', { name: 'Check file' }).click()
+  await dialog.getByLabel('Database name, to confirm').fill('shop')
+  await dialog.getByRole('button', { name: 'Import', exact: true }).click()
+  const progress = dialog.getByRole('status', { name: 'Import progress' })
+  await expect(progress).toContainText('Statement 1 of 2')
+  const workspace = app(page).locator('.workspace')
+  await expect(workspace).toHaveAttribute('inert', '')
+
+  /** Whether the admin's page has the focus on the app, and the app's shadow root in the dialog. */
+  const focus = () =>
+    page.evaluate(() => {
+      const host = document.querySelector('otw-db-app')!
+      const root = host.shadowRoot!
+      const box = root.querySelector('[role="dialog"][aria-label="Import SQL"]')!
+      return {
+        onTheApp: document.activeElement === host,
+        inTheDialog: box.contains(root.activeElement),
+      }
+    })
+  for (const key of ['Tab', 'Shift+Tab']) {
+    for (let pressed = 0; pressed < 6; pressed += 1) {
+      await page.keyboard.press(key)
+      expect(await focus(), `after ${key}, ${pressed + 1} times`).toEqual({
+        onTheApp: true,
+        inTheDialog: true,
+      })
+    }
+  }
+  // All of that while the statement ran: Stop is the only button, and nothing failed.
+  await expect(dialog.locator('.dialog-actions').getByRole('button')).toHaveText(['Stop'])
+  await expect(progress).toContainText('Statement 1 of 2')
+  await expect(dialog.getByRole('alert')).toHaveCount(0)
+
+  await dialog.getByRole('button', { name: 'Stop' }).click()
+  await expect(dialog.getByRole('status').filter({ hasText: 'Stopped' })).toHaveText(
+    /^Stopped after statement [12] of 2\. What ran stays\.$/,
+    { timeout: 15_000 },
+  )
+  await dialog.getByRole('button', { name: 'Close' }).click()
+  await expect(workspace).not.toHaveAttribute('inert')
+})
+
 test('serves its API to administrators only', async ({ request }) => {
   const anonymous = await request.get('/api/p/db/api/connections', {
     headers: { 'x-db-admin': '1' },

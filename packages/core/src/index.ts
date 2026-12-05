@@ -29,3 +29,27 @@ export type { SchemaChoice } from './backup/dump.ts'
 export type { BackupHeader, BackupSummary } from './backup/format.ts'
 export type { PgTool } from './backup/pg-tools.ts'
 export type { RestorePlan, RestoreResult } from './backup/restore.ts'
+// Types only: an import's code loads on the first import, and what the browser shares of it is
+// `@otwdesign/db-core/import`.
+export type {
+  ImportAcceptedLine,
+  ImportBatch,
+  ImportBeatLine,
+  ImportDatabase,
+  ImportDoneLine,
+  ImportEnded,
+  ImportEndRequest,
+  ImportFailedLine,
+  ImportFailureState,
+  ImportLimits,
+  ImportLine,
+  ImportLostLine,
+  ImportModeLine,
+  ImportOptions,
+  ImportRunQuery,
+  ImportStarted,
+  ImportStartRequest,
+  ImportStatementLine,
+  ImportStatus,
+  ImportStoppedLine,
+} from './import/protocol.ts'

@@ -2,6 +2,8 @@ import { afterEach, describe, expect, it, vi } from 'vitest'
 import { createApi } from '../src/api.ts'
 
 const sent: { url: string; body: unknown }[] = []
+/** What each call gave fetch beside its URL and body. */
+const given: RequestInit[] = []
 
 function answer(body: unknown) {
   vi.stubGlobal(
@@ -11,6 +13,7 @@ function answer(body: unknown) {
         url,
         body: init.body === undefined ? undefined : JSON.parse(init.body as string),
       })
+      given.push(init)
       return new Response(JSON.stringify(body), { headers: { 'content-type': 'application/json' } })
     }),
   )
@@ -18,6 +21,7 @@ function answer(body: unknown) {
 
 afterEach(() => {
   sent.length = 0
+  given.length = 0
   vi.unstubAllGlobals()
 })
 
@@ -63,5 +67,37 @@ describe('createApi on another database', () => {
     answer({ tables: [] })
     await createApi({ api: '/db/api' }, () => {}).tables('main')
     expect(sent.map((s) => s.url)).toEqual(['/db/api/tables?connection=main'])
+  })
+})
+
+describe('createApi for an import', () => {
+  const request = {
+    connection: 'shop',
+    database: 'shop',
+    confirm: 'shop',
+    file: { name: 'dump.sql', size: 10, statements: 1 },
+  }
+
+  // The dialog cuts import-start when it has waited long enough: the request is let go of, not
+  // left to hang behind a proxy that never answers.
+  it('gives import-start the signal it is given', async () => {
+    answer({ import: 'a'.repeat(32) })
+    const signal = new AbortController().signal
+    await createApi({ api: '/db/api' }, () => {}, 'arena_live').importStart(request, signal)
+    expect(sent).toEqual([{ url: '/db/api/import-start', body: request }])
+    expect(given[0]!.signal).toBe(signal)
+  })
+
+  // A window that never had the import's id ends the viewer's open one: the server finds it by
+  // who asks, and never by a database or an id sent along.
+  it('ends the viewer’s open import by `current`, with no id and no database', async () => {
+    answer({ done: 3, rolledBack: true, since: 2 })
+    const signal = new AbortController().signal
+    const api = createApi({ api: '/db/api' }, () => {}, 'arena_live')
+    expect(await api.importEndOpen('shop', signal)).toEqual({ done: 3, rolledBack: true, since: 2 })
+    expect(sent).toEqual([
+      { url: '/db/api/import-end', body: { connection: 'shop', current: true } },
+    ])
+    expect(given[0]).toMatchObject({ method: 'POST', signal })
   })
 })

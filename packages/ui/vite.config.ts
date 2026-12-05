@@ -14,6 +14,10 @@ export default defineConfig({
     alias: {
       // The core's file formats, shared with the server; a plain module with nothing from Node.
       '@otwdesign/db-core/format': fileURLToPath(new URL('../core/src/format.ts', import.meta.url)),
+      // An import's batch format and limits, shared with the server the same way.
+      '@otwdesign/db-core/import': fileURLToPath(
+        new URL('../core/src/import/shared.ts', import.meta.url),
+      ),
     },
   },
   base: '/__OTW_DB_BASE__/',
@@ -27,7 +31,7 @@ export default defineConfig({
     assetsInlineLimit: 0,
     cssCodeSplit: false,
     modulePreload: false,
-    // The editor's file is 400 KB (130 KB gzipped), kept a year by browsers.
+    // The editor's file is 405 KB (131 KB gzipped), kept a year by browsers.
     chunkSizeWarningLimit: 500,
   },
 })

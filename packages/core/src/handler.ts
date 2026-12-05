@@ -1,3 +1,4 @@
+import { readText } from './body.ts'
 import { driverKind } from './connections.ts'
 import { openDriver } from './drivers/index.ts'
 import { DbAdminError, QueryError } from './errors.ts'
@@ -17,6 +18,7 @@ import type {
 } from './types.ts'
 import { ROUTES } from './routes.ts'
 import type * as BackupApi from './backup/api.ts'
+import type * as ImportApi from './import/api.ts'
 import { renderAsset, renderIndex, type UiAssets } from './ui.ts'
 
 /** What `createDbAdmin` needs: who may use the tool, the databases it may open, its limits. */
@@ -52,6 +54,37 @@ export interface DbAdminOptions {
   backups?: {
     /** The biggest backup a restore takes, in bytes. Defaults to 1 GiB. */
     maxRestoreBytes?: number
+  }
+  /**
+   * Imports of SQL files (MySQL and MariaDB). The browser reads the file and sends its statements
+   * in batches; the server keeps one connection open for each import, and of the file only the
+   * batch that is running.
+   *
+   * The audit log has the file's statements, though, logged before each batch runs: a
+   * `CREATE USER` with its password, the `GRANT`s, the short `INSERT`s with their rows. Only a
+   * long `INSERT` or `REPLACE` of nothing but rows of plain values is shortened (see
+   * `AuditEvent.statement`). By default that log is the server's own output; `audit` sends it
+   * elsewhere, or turns it off.
+   */
+  imports?: {
+    /** How long one statement of a file may run, in milliseconds. Defaults to 30 minutes. */
+    statementTimeoutMs?: number
+    /**
+     * How long an import stays open with no request for it, in milliseconds, before it is
+     * stopped, rolled back and closed: its browser has gone. Defaults to 5 minutes.
+     */
+    idleMs?: number
+    /**
+     * How long the person has to choose after a statement fails (try again, skip, stop), in
+     * milliseconds, before the import is closed: its connection may hold locks on a live
+     * database. Defaults to 2 minutes.
+     */
+    pauseMs?: number
+    /**
+     * Imports open at once on one connection, all viewers together; each viewer has one at most.
+     * Defaults to 2.
+     */
+    perDriver?: number
   }
 }
 
@@ -112,6 +145,15 @@ const OPERATORS: ReadonlySet<string> = new Set<FilterOperator>([
   'starts with',
   'ends with',
 ])
+/** An import's limits when the options set none. */
+const IMPORT_DEFAULTS: ImportApi.ImportSettings = {
+  statementTimeoutMs: 1_800_000,
+  idleMs: 300_000,
+  pauseMs: 120_000,
+  perDriver: 2,
+}
+/** The longest a timer waits, in milliseconds: no limit of an import is longer. */
+const LONGEST_MS = 2_147_483_647
 /** Sent by the browser app on every call; a form on another site can't send it. */
 export const CSRF_HEADER = 'x-db-admin'
 
@@ -153,6 +195,21 @@ export function createDbAdmin(options: DbAdminOptions): DbAdmin {
     viewer,
     record,
     maxRestoreBytes,
+  })
+  // Loaded on the first request about an import, and never by a host that imports nothing.
+  let importApi: Promise<typeof ImportApi> | undefined
+  const imports = () => (importApi ??= import('./import/api.ts'))
+  const importSettings = importSettingsOf(options.imports)
+  /** Names this createDbAdmin among the others of the process: its `close()` ends its own imports. */
+  const owner = {}
+  /** What an import endpoint needs to know. An import names its own database, so none is reached. */
+  const importContext = async (viewer: Viewer, connection: unknown) => ({
+    ...(await reach(viewer, connection)),
+    viewer,
+    record,
+    settings: importSettings,
+    timeoutMs: limits.timeoutMs,
+    owner,
   })
 
   function driver(connection: ConnectionConfig): Driver {
@@ -267,6 +324,7 @@ export function createDbAdmin(options: DbAdminOptions): DbAdmin {
               ...opened.capabilities,
               databases: opensOthers(connection),
               backup: typeof opened.session === 'function',
+              import: typeof opened.importer === 'function',
             }
           } catch (error) {
             if (!(error instanceof DbAdminError)) throw error
@@ -601,6 +659,54 @@ export function createDbAdmin(options: DbAdminOptions): DbAdmin {
       },
     },
     {
+      method: 'GET',
+      path: '/api/import-options',
+      async run(request, viewer) {
+        const params = new URL(request.url).searchParams
+        const context = await importContext(viewer, params.get('connection'))
+        return (await imports()).options(context)
+      },
+    },
+    {
+      method: 'GET',
+      path: '/api/import-status',
+      async run(request, viewer) {
+        const params = new URL(request.url).searchParams
+        const context = await importContext(viewer, params.get('connection'))
+        return (await imports()).status(context, params.get('import'))
+      },
+    },
+    {
+      method: 'POST',
+      path: '/api/import-start',
+      async run(request, viewer) {
+        const body = await json(request)
+        const context = await importContext(viewer, body.connection)
+        // With the request's signal: an import nobody is left to hear of is ended as it opens.
+        return (await imports()).start(context, body, request.signal)
+      },
+    },
+    {
+      method: 'POST',
+      path: '/api/import-end',
+      async run(request, viewer) {
+        const body = await json(request)
+        const context = await importContext(viewer, body.connection)
+        return (await imports()).end(context, body)
+      },
+    },
+    {
+      method: 'POST',
+      path: '/api/import-run',
+      async run(request, viewer) {
+        // The body is the batch, and is read only once the import has been found free for it:
+        // which import and which statements comes in the address.
+        const params = new URL(request.url).searchParams
+        const context = await importContext(viewer, params.get('connection'))
+        return (await imports()).run(context, request)
+      },
+    },
+    {
       method: 'POST',
       path: '/api/cancel',
       async run(request, viewer) {
@@ -698,6 +804,9 @@ export function createDbAdmin(options: DbAdminOptions): DbAdmin {
       return reply(404, { error: { code: 'not-found', message: 'Not found.' } })
     },
     async close() {
+      // Its imports first: each is stopped, rolled back and logged as closed. A driver closed
+      // under one would cut its connection with none of that.
+      if (importApi) await (await importApi).close(owner)
       const open = [...drivers.values(), ...[...others.values()].flatMap((o) => [...o.values()])]
       drivers.clear()
       others.clear()
@@ -732,6 +841,22 @@ function pathMatches(pattern: string, path: string): boolean {
 async function defaultUi(): Promise<UiAssets> {
   const { assets } = (await import('@otwdesign/db-ui')) as { assets: UiAssets }
   return assets
+}
+
+/** The host's settings for imports, with the defaults for those it leaves out. */
+function importSettingsOf(given: DbAdminOptions['imports'] = {}): ImportApi.ImportSettings {
+  const settings = { ...IMPORT_DEFAULTS }
+  for (const name of Object.keys(IMPORT_DEFAULTS) as (keyof ImportApi.ImportSettings)[]) {
+    const value = given[name]
+    if (value === undefined) continue
+    if (!Number.isSafeInteger(value) || value < 1 || value > LONGEST_MS) {
+      throw new Error(
+        `imports.${name} is a whole number from 1 to ${LONGEST_MS}, not ${String(value)}.`,
+      )
+    }
+    settings[name] = value
+  }
+  return settings
 }
 
 function oneDatabase(connection: ConnectionConfig): DbAdminError {
@@ -803,10 +928,7 @@ async function json(request: Request): Promise<Record<string, unknown>> {
       'unsupported-media-type',
     )
   }
-  const length = Number(request.headers.get('content-length') ?? 0)
-  if (length > MAX_BODY) throw tooLarge()
-  const body = await request.text()
-  if (body.length > MAX_BODY) throw tooLarge()
+  const body = await readText(request, MAX_BODY, 'The request')
   let parsed: unknown
   try {
     parsed = JSON.parse(body)
@@ -817,10 +939,6 @@ async function json(request: Request): Promise<Record<string, unknown>> {
     throw new DbAdminError('The body is a JSON object.', 400, 'bad-request')
   }
   return parsed as Record<string, unknown>
-}
-
-function tooLarge() {
-  return new DbAdminError('The request is larger than 1 MB.', 413, 'too-large')
 }
 
 function text(value: unknown, field: string): string {

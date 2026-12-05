@@ -8,7 +8,8 @@
     "noEmit": true,
     "paths": {
       "@otwdesign/db-core": ["../core/src/browser.ts"],
-      "@otwdesign/db-core/format": ["../core/src/format.ts"]
+      "@otwdesign/db-core/format": ["../core/src/format.ts"],
+      "@otwdesign/db-core/import": ["../core/src/import/shared.ts"]
     }
   },
   "include": ["src", "test", "vite.config.ts"]

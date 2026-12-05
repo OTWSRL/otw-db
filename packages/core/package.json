@@ -40,6 +40,11 @@
       "types": "./dist/format.d.ts",
       "default": "./dist/format.js"
     },
+    "./import": {
+      "@otwdesign/source": "./src/import/shared.ts",
+      "types": "./dist/import/shared.d.ts",
+      "default": "./dist/import/shared.js"
+    },
     "./routes": {
       "@otwdesign/source": "./src/routes.ts",
       "types": "./dist/routes.d.ts",

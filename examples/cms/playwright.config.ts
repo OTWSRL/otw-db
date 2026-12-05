@@ -11,9 +11,9 @@ export default defineConfig({
   use: { baseURL: `http://localhost:${PORT}`, trace: 'retain-on-failure' },
   projects: [{ name: 'chromium', use: { ...devices['Desktop Chrome'] } }],
   webServer: {
-    // A fresh embedded database each run, so the first visit sets the site up.
-    // Built first (the repo's test:e2e does); a fresh database each run.
-    command: `node -e "fs.rmSync('.data/e2e', { recursive: true, force: true })" && pnpm start`,
+    // Built first (the repo's test:e2e does). A fresh embedded database each run, so the first
+    // visit sets the site up, and MariaDB beside it for the tool's second connection.
+    command: 'node e2e/serve.mjs',
     url: `http://localhost:${PORT}`,
     reuseExistingServer: false,
     timeout: 300_000,

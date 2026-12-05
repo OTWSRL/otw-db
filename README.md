@@ -38,6 +38,9 @@ a window with the schema's tables in a sidebar, tabs for tables and SQL editors,
 - **Backups:** the toolbar's Back up and restore downloads a PostgreSQL database's schemas as a
   `.sql.gz`, and restores one, on any host, Vercel included. Where the server has `pg_dump`, it can
   make pg_dump's `.dump` too. See [Backups](#backups).
+- **Import SQL:** the toolbar's Import SQL runs a `.sql` or `.sql.gz` file, such as phpMyAdmin's
+  export or a `mysqldump`, on a MySQL or MariaDB connection: a statement at a time, as the `mysql`
+  client does, after a check that runs nothing. See [Importing SQL](#importing-sql).
 - **Shortcuts:** ⌘P open a table, ⌘K open another database, ⌘E new SQL editor, ⌘R refresh, ⌘F
   filter, ⌥W close the tab (a browser keeps ⌘W), ⌘[ and ⌘] switch tabs. Ctrl instead of ⌘ off a
   Mac.
@@ -156,6 +159,357 @@ by default, 800 on Pro. For a database of gigabytes, use pg_dump on a machine of
 host's backups. On the CMS's embedded database, the site waits while either runs; restart a site
 after restoring its database, so it reads it again.
 
+## Importing SQL
+
+The toolbar's **Import SQL** (MySQL and MariaDB connections) runs an SQL file, such as
+phpMyAdmin's export or a `mysqldump`, a statement at a time, as `mysql < file` does. It needs a
+`write` connection; on a read-only one the dialog only says so.
+
+The browser reads the file and cuts it into statements. The server opens one connection for the
+import and runs them on it in the file's order, so what the file sets, locks and leaves
+uncommitted (`SET`, user variables, `LOCK TABLES`, a transaction) holds from one statement to the
+next. The tool keeps nothing of the file beyond the batch it's running, on the server or in the
+database; the audit log does get its statements, as **The audit log** below says. The server
+splits no text itself: each statement is one query, on a connection that can't run two in one
+whatever its URL says.
+
+**Check file** reads the file once, in the browser, and runs nothing. It shows:
+
+- how many statements the file holds, of which kinds, and the tables it makes, drops, fills and
+  changes;
+- the tables the chosen database already has that the file makes or drops;
+- what the connection's login may not run there, by its grants (`CREATE`, `ALTER`, `INDEX`,
+  `DROP`, `LOCK TABLES`, `TRIGGER`…);
+- the statements that act on the whole server: users and grants, `SET GLOBAL`;
+- the statements that leave the chosen database (`USE`, `CREATE DATABASE`, `DROP DATABASE`, a
+  table named with another database's name), which must be ticked before the import may start;
+- what an import refuses, with the statement's number and its line: see the limits below;
+- the statements the import won't send, because the file set a character set before them in
+  which the server would read them otherwise (gbk and the like, see the limits below): the first
+  by its number and line, and how many there are.
+
+The check reads each statement's first words, not all of it. Of MariaDB's `SET STATEMENT … FOR`
+it reads the statement after `FOR`, which is what runs; of a statement that starts with `WITH`,
+the statement after its common table expressions. What the body of a trigger or a routine does
+(and so what a `CALL` runs), what a block of statements does (MariaDB's `BEGIN NOT ATOMIC`), a
+table a statement only reads, and text that `PREPARE` or `EXECUTE IMMEDIATE` runs aren't looked
+at: a `DROP` in another database run that way isn't listed, and asks for no tick. It's a help,
+not a guard: a file runs as the connection's login, so import the files you made, or trust.
+
+**Import** asks you to type the database's name, which the server compares with the database it
+selected, and asks once more on a connection tagged `production`. Then:
+
+- While the import opens, Cancel is there. The dialog is back at once, and an import the server
+  opens all the same is ended as soon as its answer arrives; Import, pressed again meanwhile,
+  waits for that, as "Opening the import…" with Cancel there. The server has 60 seconds to
+  answer. After that the dialog stops waiting and says an import may be open: the server closes
+  one that nothing has asked about for 5 minutes. The server itself ends an import at once when
+  the request that opened it has gone by then, where the host tells it so.
+- The session the server opens may read strings another way than the check took it to (its
+  `sql_mode` has `NO_BACKSLASH_ESCAPES` or `ANSI_QUOTES` where the server's own has not, or the
+  other way round). Nothing is sent then: that import is ended, the file is checked again as the
+  session reads it, and you tick and type the database's name again for what that check shows.
+- It shows the statement it's at and of how many, the megabytes sent, the rows changed and the
+  time, and says so when one statement has run for more than 10 seconds. The rows are those the
+  statements that change rows report: `INSERT`, `REPLACE`, `UPDATE`, `DELETE`,
+  `CREATE TABLE … SELECT`, and others such as `CALL` and `LOAD DATA`. Not counted: what the
+  server reports for an `ALTER TABLE`, a `CREATE INDEX` or a `DROP INDEX`, which is the rows of
+  the table it copied. Stop is always there: the running statement is stopped with
+  `KILL QUERY`, a transaction the file has open is rolled back, and the connection is closed.
+- Escape and a click outside do nothing while it runs, and closing the tab asks first. Tab stays
+  inside the dialog for as long as it's open, and the workspace behind it takes no focus, so the
+  keyboard can't leave a running import for what is behind it. The browser's Back is held where
+  the browser has the Navigation API, and the dialog says so. An import whose dialog has gone is
+  ended as Stop ends it: by the page itself when a Back that wasn't held takes the workspace away;
+  from another window, or on a later visit, where the dialog offers End that import (see the
+  limits below); or by the server once nothing has asked about the import for 5 minutes.
+- When the dialog can't tell whether the import is still open (the server stopped answering,
+  say), it says so. Ask again asks the server where the import is. Stop asks it to end the import
+  and shows how it ended. Stop and close asks the same and closes the dialog without waiting for
+  the answer. Once the import was asked to end, nothing more of the file is sent: when that end
+  isn't heard of, Stop and Stop and close are all that's left.
+- When a statement fails, the import waits on its connection. The dialog shows the statement's
+  number and line, the server's error number and message, and its first characters, and says what
+  became of the statements before it: kept, run and not yet committed, rolled back with the
+  file's transaction, or not known (below). Then, unless the import ended there, you choose: try
+  it again, skip it and go on (as `mysql --force` would), or stop. The choice has 2 minutes,
+  counted down, because the connection may hold locks on a live database; after that the import
+  is closed. Once the import is being ended (by another window, say), a choice is refused, and
+  the dialog then says how the import ended. Left waiting at the choice, it shows that once the
+  import has ended, the next time it asks the server about it: it does every 45 seconds.
+- A statement the tool refuses without sending it changes nothing on the server: one longer than
+  the server takes, or one the server would read otherwise in the character set the file set
+  (both in the limits below). What ran before it is as it was, a transaction the file has open
+  stays open and uncommitted, and the choice is offered whatever kind of statement it is. The
+  dialog says the statement wasn't sent, why, and what to change. Trying it again is refused the
+  same way: skip it, or stop and change the file.
+- All that ran before is called kept only when no transaction was open, or when the failed
+  statement is of a kind that commits what is open before it does anything of its own, no
+  transaction is open after it, and its error is one known to come from its own work after that
+  commit: a table that exists or doesn't, a definition the server refuses, a privilege the login
+  lacks, data an `ALTER` can't convert, and the like, each seen so on MySQL 8.4 or MariaDB 11.4.
+  The kinds that commit first are `CREATE`, `ALTER` and `DROP` of a database, table, index,
+  view, trigger, routine, event or user (with `DEFINER=` and the like after the first word too,
+  but not behind a comment, and not of a temporary table), `RENAME TABLE`, `RENAME USER`,
+  `TRUNCATE`, `GRANT`, `REVOKE` and `LOCK TABLES`. After any other error the commit itself may be
+  what failed, and then all before the statement is undone: a cluster refuses one with a
+  deadlock's 40001, MySQL's commit can fail with 1180 or a replication hook's 3100, a wait for a
+  backup's lock with 1205, MariaDB's Galera with 1105 past its write-set limit, the binary log
+  with 1026, and the server doesn't say which it was. So it isn't known, as below, and the import
+  ends there. That's so for an `ALTER` that waited longer than `lock_wait_timeout` for its table
+  too, though its commit held: a commit that waited for a backup's `FLUSH TABLES WITH READ LOCK`
+  gives up with the same 1205, and is undone. A `CREATE TABLE` of a table that exists (1050), as
+  a dump imported twice has, is kept, and the choice is offered. When one of these fails and a
+  transaction is still open after it, the dialog says that what ran in that transaction isn't
+  committed yet, unless the failed statement committed it; but not after an error a failed
+  commit is known to give (40001 and its class, 1180, 3100, 1205, 1317, 1969, 1290): then that
+  isn't known either. MySQL and MariaDB were only seen to leave one open when they refused the
+  statement before its commit (a syntax error, a collation they don't know), which commits
+  nothing, but the server doesn't say which it was: so nothing in that transaction is called
+  undone after it (below).
+- Some statements can end the file's transaction either way when they fail: a `CALL`, an
+  `EXECUTE`, MariaDB's `SET STATEMENT … FOR`, a compound statement, a `COMMIT` or a `ROLLBACK`
+  that failed, a statement behind a comment, and any other that isn't a plain statement (the list
+  below), a `SET` or one of the kinds that commit first. A procedure can commit inside, or roll
+  back in a handler and pass its error on, and the server only says that a transaction is open,
+  not which one. When such a statement fails inside a transaction the file opened, the import
+  ends there, and what is still open is rolled back. Whatever the error's number (a procedure can
+  commit and then fail as a deadlock does), the dialog says that whether the statements from that
+  transaction's first to the one before the failed one were kept is not known: look at the tables
+  before importing again. Nothing is offered to run again or to skip, and those statements
+  aren't counted as done.
+- A skipped statement is left out once. When the server later rolls back the transaction it was
+  in, the server no longer takes it as one to skip: going on sends it again with the rest of that
+  transaction, and you are asked again if it fails again. The dialog names such statements before
+  you choose, and again once they have run.
+- After a deadlock the server has rolled the file's transaction back. After a lock wait that ran
+  out it has done so only where it's set to (`innodb_rollback_on_timeout`, off by default);
+  elsewhere it undid that statement alone, and the ones before it are kept: run, and not yet
+  committed. A transaction is called rolled back only when no statement in it can have committed
+  on its way and begun another. Plain statements (the list below) and `SET`s can't; nor can
+  `BEGIN`, `START TRANSACTION` or one of the kinds that commit first as its first statement,
+  which commits only what came before it. Any other may, such as a second `START TRANSACTION`,
+  `COMMIT AND CHAIN`, a `CALL`, an `EXECUTE`, or one of the kinds that commit first that failed
+  inside it (above). The server then undid only the transaction open last, what ran before that
+  commit is kept, and the server doesn't say where it was. So the import ends there, and, as
+  after a failed `CALL`, the dialog says that whether the statements from the transaction's
+  first were kept isn't known: look at the tables before importing again. After a rollback the
+  import goes back to that transaction's first statement, and Try again runs it from there.
+  That's offered only when the transaction can be run again as it first ran: `BEGIN`,
+  `START TRANSACTION` or a plain statement opened it, it held plain statements alone (`INSERT`,
+  `REPLACE`, `UPDATE`, `DELETE`, `SELECT`, `DO`, `USE`, `SAVEPOINT`, `RELEASE`), and the
+  database selected, the `sql_mode` bits that decide how strings are read
+  (`NO_BACKSLASH_ESCAPES`, `ANSI_QUOTES`) and how the character set takes the file's text are
+  still what they were when it opened: a rollback takes back none of them. Where that isn't so
+  (a `USE` of another database, a `SET`), the import ends there, and the dialog says from which
+  statement the transaction was undone. When the transaction is longer than the 33 million
+  characters the browser keeps of the file, it can't be sent again either: the dialog says so
+  and offers Stop alone, with the time the server still waits before it closes the import.
+  Either way the statements, megabytes and rows of a transaction the server rolled back, or of
+  one that isn't known to be kept, come off the count shown. A rerun can't take back two things:
+  the rows the undone statements put into tables without transactions (MyISAM, Aria), which the
+  server kept, and a user variable that a statement other than `SET` assigned (`@n := @n + 1`,
+  `SELECT … INTO @n`), which holds what the first run left in it.
+- The check notes how it took the session to read each statement, as the file's `SET`s, `USE`s
+  and `DROP DATABASE`s say: the `sql_mode` bits that decide where a statement ends, how the
+  character set statements are read in takes the file's text (see the limits), and the database
+  selected. The server ends a batch after each statement that changes any of these, and says
+  what they are now; after a statement it refused, the browser asks it before it sends more. A
+  statement is sent only while the server's session reads it as the check took it to.
+- Where it doesn't, nothing more is sent, and the import pauses. That's so after a `SET` or a
+  `USE` the server refused and you skipped (a `mariadb-dump --databases` imported into MySQL,
+  whose `CREATE DATABASE` names a collation MySQL doesn't have, so that its `USE` fails too),
+  after a `SET` the server read otherwise than the check did, and after a statement the check
+  doesn't look into (a procedure, a prepared statement) that changed the session. The rest of
+  the file is checked again as the server's session reads it, and the dialog says why (the
+  statement that was skipped, or from which statement the session reads otherwise, and how)
+  and shows that check: what the rest makes, drops and fills, what leaves the database, the
+  statements the import won't send, what it refuses, and what the login may not run. When the
+  session has another database selected than the one chosen, or none, it says so. Go on with
+  the rest needs the tick again where the rest leaves the database or the session is in another
+  one, but not the database's name; it can't be chosen when the rest holds a statement the
+  import refuses. Stop is always there. The pause has as long as a choice after a failure
+  (`imports.pauseMs`, 2 minutes; after Try again, what is left of that choice's time), counted
+  down, and the dialog keeps the import open meanwhile; then it stops the import, as Stop does.
+- Dumps as phpMyAdmin, `mysqldump` and `mariadb-dump` write them were seen not to pause on
+  MySQL 8.4 and MariaDB 11.4 (and on a MariaDB whose `sql_mode` has `ANSI_QUOTES`), a
+  `--databases --add-drop-database` dump into the database of the same name included, while
+  their statements run. Names are compared as written: where the server doesn't tell names
+  apart by case (`lower_case_table_names`), a `USE` or a `DROP DATABASE` that writes the
+  database's name in other letters than the server does can make it pause.
+- At the end it shows the statements run and those skipped, the rows changed, the warnings and
+  the time, and the table list is read again. Skipped are the statements the server left out,
+  not the times Skip was pressed. A transaction the file left open is rolled back, as the
+  `mysql` client does at the end of a file, and the dialog says which statements that undid.
+  Where a statement in that transaction may have committed on its way and begun another (as
+  above), it isn't known where the one rolled back began: the dialog then says only that it was
+  rolled back, at the end as after Stop.
+
+**What an import can't undo.** It isn't all or nothing: MySQL commits at every `CREATE`, `ALTER`
+and `DROP`, so what ran stays when an import stops partway. Take a backup first. A stopped import
+can't be continued from where it got to: the dialog says exactly how far that was, and the file
+is imported again (a dump that drops its tables before it makes them runs twice as well as
+once). When the server restarts, or the connection goes, in the middle of one, what the file had
+uncommitted is undone by the database, and at most the statement running then is in doubt: an
+`INSERT` into a table with no unique key, run again, has its rows twice.
+
+**How fast.** A 319 MB phpMyAdmin dump (6,606 statements, 2,457,878 rows) was imported through
+the dialog in 54 seconds, behind nginx with its buffering on, into MariaDB 11.8. The `mariadb`
+command-line client took 36 seconds on the same machine just before, and `CHECKSUM TABLE` gave the
+same for both.
+
+**Limits:**
+
+- A statement is 4 MB at most (4,194,300 bytes of UTF-8), from its first character to its
+  delimiter. A `mysqldump`'s `INSERT`s are about 1 MB each unless it was told otherwise; a single
+  row larger than the limit can't be imported. Where a server's `max_allowed_packet` is smaller,
+  a statement longer than it takes isn't sent: the import stops at it with ERROR 1153, as above.
+- The file is UTF-8, as phpMyAdmin and `mysqldump` write it. One that isn't (a dump of binary
+  columns made without `--hex-blob`, say) is refused, with the byte where it stops being text.
+  The import's session starts as `utf8mb4` with the server's own collation for it
+  (`SET NAMES utf8mb4`), as the `mysql` client's does.
+- A file may set another character set for its statements (`SET NAMES gbk`,
+  `SET CHARACTER SET`, `SET character_set_client`), and the server then reads them in that set.
+  Read in gbk, big5, sjis, cp932 or gb18030, UTF-8 text can end a string or a name where the
+  browser saw none end, and the server would run something other than what the check showed. So
+  while the session reads statements in a set of several bytes a character other than UTF-8's
+  (those five, eucjpms, euckr, gb2312 and ujis), a statement with text beyond ASCII isn't sent:
+  the import stops at it as at a failed statement, with ERROR 1235 and a message that says to set
+  `utf8mb4` first. Nothing was sent, so a transaction the file has open stays as it was, and
+  skipping the statement is offered whatever kind it is (above). ASCII statements go as before.
+  Under swe7, which reads some of ASCII's signs as letters, and under a set the tool doesn't
+  know, no statement is sent. The sets of one byte a character (`latin1` and the like) go as
+  before, and the server stores the file's bytes as the `mysql` client does. The check names the
+  first statement that will be refused this way, and how many there are, before anything runs,
+  as far as the file's `SET NAMES`, `SET CHARACTER SET` and `SET character_set_client` say it
+  (and the user variables a dump keeps the set in). That is a help, as the rest of the check is:
+  the import itself decides, statement by statement, and pauses where the session's set takes
+  the file's text otherwise than the check took it to (above).
+- `.sql`, or `.sql.gz`, told by its first bytes. A `.zip` isn't taken: unpack it.
+- No `XA` transactions: one that is prepared outlives its connection, locks and all.
+- A file that changes how its statements are read (the `sql_mode` bits, how the character set
+  takes its text, the database selected) 100,000 times or more can't be imported: the check
+  stops at that statement, and says so. A dump changes it a few times, and once a database.
+- One statement may run for 30 minutes (`imports.statementTimeoutMs`). Then it's stopped, and
+  counts as failed.
+- Each viewer has one import open on a connection, and a connection two, all viewers together
+  (`imports.perDriver`). A second one is refused (409, `import-open`), and the refusal says in
+  about how many minutes the open one closes by itself if nothing asks after it, and to end that
+  one first to start another now. The dialog says so when a viewer's import is open from another
+  window or an earlier visit, and offers End that import. It asks first, then ends it as Stop
+  does: the statement it runs is stopped, a transaction it has open is rolled back, and what it
+  committed stays. When the server is ending that import already, the dialog says so instead.
+- It reads a file as the `mysql` client does, with these differences. Of the client's own
+  commands it knows `DELIMITER` only: `source`, `\.` and the like reach the server as SQL, which
+  refuses them. A carriage return inside a string is kept, as with `mysql --binary-mode`.
+  MariaDB's `/*M! … */` is code on MariaDB and a comment on MySQL, as each one's own client reads
+  it.
+- The tool follows the import's session (the database selected, `sql_mode`, the character set
+  statements are read in, an open transaction) from what the server reports with each answer. It
+  asks the session itself after a statement that changed it or returned rows, and after one the
+  server refused. Where those reports don't all arrive, it asks after every statement: one more
+  round trip a statement. That is so on MariaDB (seen on 11.4), which doesn't report a
+  `SET @@sql_mode = …` and the like; behind a database proxy that doesn't pass session tracking
+  on; and after a file turns tracking off. The question runs in the file's session, so the
+  file's next statement reads of it, not of the file's own last one: `ROW_COUNT()` is -1,
+  `FOUND_ROWS()` is 1, and on MySQL `SHOW WARNINGS` shows nothing (MariaDB keeps the warnings).
+  So `SELECT FOUND_ROWS()` after a `SELECT SQL_CALC_FOUND_ROWS …` gives 1 everywhere, and
+  `SELECT ROW_COUNT()` after an `UPDATE` gives the `mysql` client's answer only where the
+  reports arrive.
+
+**It needs one server process, in this version.** The import's connection and its position are
+in the memory of the process that opened it: a VPS, a container, `next start`, the CMS on a
+server, the `otw-db` command. On a host with several instances (Vercel, Lambda, Cloud Run,
+Node's cluster or PM2 with more than one worker) a request reaches whichever instance is free,
+and one that doesn't hold the import answers that there's no such import (404,
+`unknown-import`): the dialog stops there and shows it. The instance that does hold it closes it
+once no request about it has reached it for 5 minutes, rolled back like any other. After a
+restart of the tool the same answer comes, and the statement that ran then may still be running
+on the database server: a new import waits until it has ended, and says so.
+
+**What it gives a `write` viewer** that the SQL editor doesn't:
+
+- statements of up to 30 minutes, where the editor's have 30 seconds (`limits.timeoutMs`);
+- a session that lasts: the editor runs each statement on a connection closed after it, and an
+  import's connection keeps what a file sets, the locks it takes (`LOCK TABLES`, `GET_LOCK`) and
+  a transaction it leaves open for as long as the import is open. That's 5 minutes after the
+  last request for it at most, and 2 minutes after a statement fails.
+
+Whoever may write to a connection may import into it. The login's grants are still the real
+boundary: a file can do what the login may, in every database it may.
+
+**A shared sign-in is one viewer.** An import belongs to who started it, as `authorize()` names
+them. Behind db-next's password, or the `otw-db` command's link, everyone signed in is the same
+viewer: they share the one import a viewer has on a connection, the dialog tells each of them
+when one is open, and any of them can end it. Only the window that started an import can go on
+with it. The app's own users (`DB_ADMIN_USERS`, the CMS's administrators) are each their own,
+and each can end their own import from any window of theirs.
+
+**Options**, each a whole number from 1 to 2,147,483,647; these are the defaults:
+
+```ts
+createDbAdmin({
+  ...options,
+  imports: {
+    statementTimeoutMs: 30 * 60_000, // how long one statement of a file may run
+    idleMs: 5 * 60_000, // open with no request for it, then stopped, rolled back and closed
+    pauseMs: 2 * 60_000, // the choice after a statement fails, or a pause, before the import closes
+    perDriver: 2, // imports open at once on one connection, all viewers together
+  },
+})
+```
+
+**The audit log** has an action of its own, `import`, and each event says which part of an import
+it is in `event.import`: its start, with the file's name, size and statements as the browser
+said them; each batch of statements twice, before its first statement is sent and when it ends
+(done, failed, lost or stopped, and how far it got); and its end, with why (asked, from the
+dialog that has it or from another window; a failure; nobody chose in time; idle, no request
+came for it in time; unheard, the request that opened it had gone by the time it was open; the
+tool closed; the connection lost) and whether a transaction was rolled back. Before a batch
+runs, its statements are logged, each whole, in events of about 32 KB that say which statements
+they hold. One kind is shortened, to keep a dump's rows out of the log: an `INSERT` or `REPLACE`
+longer than 1,024 characters that is nothing but the table's name, the columns' names, `VALUES`
+and rows of plain values (numbers, strings in single quotes, `NULL`, `TRUE`, `FALSE`, `DEFAULT`,
+hex and bit values). It is logged as its start, its length in bytes, its SHA-256 and its end,
+which is enough to find it in the file. The start is 256 characters from the statement's first
+word, with the words up to the table's name one space apart; the end is the last 256 characters
+before any white space the statement ends on.
+
+Everything else is in the log as the file has it: a `CREATE USER` with its password, the
+`GRANT`s, the short `INSERT`s with their rows. So is a long `INSERT` or `REPLACE` that holds
+anything but plain rows, because what the log leaves out must never be something a statement
+reads or does:
+
+- a `SELECT`, a function (`NOW()`, `UNHEX(…)`), a variable, `INSERT … SET` or
+  `ON DUPLICATE KEY UPDATE`;
+- a comment anywhere in it;
+- a table's name that can't be read, or doesn't end within the logged start;
+- a name in backticks with a backtick right after a character beyond ASCII (a table named
+  `` `用户` ``), or a string where backslashes before a quote come right after such a character
+  (`é\'`). Under some character sets a file can set (gbk, big5, sjis) the server would read those
+  bytes another way than the tool does. The import doesn't send such a statement while one of
+  them is set (see the limits), and the log doesn't count on that.
+
+Unless the host says otherwise that log is the server's own output, a JSON line an event, so it's
+wherever the server's logs are kept. `audit: false` turns it off, and a function given as `audit`
+takes the events instead and decides where they go.
+
+**Behind a proxy.** A batch's answer is a line per statement as it runs, and a line every 10
+seconds while one runs long. It's sent with `X-Accel-Buffering: no`, so nginx hands the lines on
+as they come, and `Cache-Control: no-store, no-transform`, so nothing compresses them and no
+cache keeps them, the browser's own included: their errors can quote the file. A proxy that
+buffers all the same doesn't break an import, it slows it: the browser takes 30 seconds without
+a line (2 and a half minutes before a batch's first) for a lost answer, asks the server where
+the import is, and goes on from there. It never sends a batch a second time on its own.
+
+- A batch is 4 MB at most, and nginx takes 1 MB unless told otherwise. Refused there (413), the
+  browser halves its batches until they pass, so an import works; a single statement larger than
+  the proxy takes can't be sent, and the dialog says so. `client_max_body_size 5m` on the tool's
+  path avoids both.
+- A read timeout of a minute is enough while statements run. Stopping can take longer, up to
+  4 and a half minutes, while a statement that won't stop is waited for: an answer the proxy cuts
+  then is asked about the same way.
+
 ## Mounting it
 
 `authorize(request)` is required: return who is asking, or `null`. Use your app's own sign-in.
@@ -219,6 +573,7 @@ DB_ADMIN_MAIN_URL=postgres://…                   # or the app's own DATABASE_U
   them. Mounting `createDbAdmin` by hand, hand them over the same way (see [Drivers](#drivers)),
   or the deployed function has no driver. MySQL and MariaDB work where the whole of
   `node_modules` is deployed (`next start` on a server), not yet in a Vercel function.
+  [Importing SQL](#importing-sql) needs that one server too.
 
 **Hono, Bun, Deno:** `app.all('/db/*', (c) => dbAdmin.fetch(c.req.raw))`, or
 `Bun.serve({ fetch: dbAdmin.fetch })`.
@@ -287,7 +642,8 @@ sending nothing: a table that keeps coming may take as long as it takes.
 A driver that opens one database at a time offers the server's others with `databases()`, which
 lists them, and `withDatabase(name)`, which returns a driver for one; the PostgreSQL driver has
 both. Backups need `session(mode)`, one transaction on a connection of its own, which the
-PostgreSQL and PGlite drivers have; `pgUrl` is where pg_dump connects, a server's only.
+PostgreSQL and PGlite drivers have; `pgUrl` is where pg_dump connects, a server's only. Imports
+need `importer()`, a connection of its own for one file, which the MySQL driver has.
 
 A driver is imported where the app runs, so from the app's own dependencies. A package that
 brings `pg` and `pg-cursor` as its own dependencies and is bundled into an app, as the CMS plugin
@@ -307,9 +663,11 @@ createDbAdmin({ ...options, driver: (connection) => openDriver(connection, { pos
 
 ```sh
 pnpm install
-pnpm check      # lint, format, types, tests; the tests start PostgreSQL in Docker
+pnpm check      # lint, format, types, tests; the tests start PostgreSQL, MySQL and MariaDB
+                # in Docker
 pnpm build
-pnpm test:e2e   # the app in Chromium against PostgreSQL in Docker (E2E_POSTGRES_URL for your own)
+pnpm test:e2e   # the app in Chromium against PostgreSQL and MariaDB in Docker
+                # (E2E_POSTGRES_URL and E2E_MARIADB_URL for your own)
 pnpm packed     # the packages packed as npm would publish them, installed into fresh apps and run
 pnpm test:all   # everything CI runs: check, e2e, packed
 ```

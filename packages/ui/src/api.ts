@@ -19,6 +19,15 @@ import type {
   TableSummary,
   UiConfig,
 } from '@otwdesign/db-core'
+import type {
+  ImportEnded,
+  ImportLine,
+  ImportOptions,
+  ImportRunQuery,
+  ImportStarted,
+  ImportStartRequest,
+  ImportStatus,
+} from '@otwdesign/db-core/import'
 
 export type {
   ApplyResult,
@@ -62,10 +71,22 @@ export class ApiError extends Error {
     readonly position?: number,
     readonly detail?: string,
     readonly hint?: string,
+    /** False when something in front of the API answered in its place: a proxy, the host. */
+    readonly ours = true,
   ) {
     super(message)
     this.name = 'ApiError'
   }
+}
+
+/** A refusal as the API writes it. */
+interface Refusal {
+  code: string
+  message: string
+  sqlState?: string
+  position?: number
+  detail?: string
+  hint?: string
 }
 
 /** A line the restore sends as it goes. */
@@ -126,18 +147,8 @@ export function createApi(config: UiConfig, onUnauthorized: () => void, database
   }
 
   async function failure(response: Response): Promise<ApiError> {
-    const answer = (await response.json().catch(() => ({}))) as {
-      error?: {
-        code: string
-        message: string
-        sqlState?: string
-        position?: number
-        detail?: string
-        hint?: string
-      }
-    }
+    const e = refusalIn(await response.json().catch(() => null))
     if (response.status === 401) onUnauthorized()
-    const e = answer.error
     return new ApiError(
       response.status,
       e?.code ?? 'failed',
@@ -146,6 +157,7 @@ export function createApi(config: UiConfig, onUnauthorized: () => void, database
       e?.position,
       e?.detail,
       e?.hint,
+      e !== undefined,
     )
   }
   /** A call on the database this API is for. */
@@ -285,8 +297,69 @@ export function createApi(config: UiConfig, onUnauthorized: () => void, database
     /** Drops an upload that won't be restored after all. */
     restoreDiscard: (connection: string, upload: string) =>
       on<{ discarded: true }>('/restore-discard', { connection, upload }),
+    /**
+     * What the Import SQL dialog shows first. An import names its own database, so none of
+     * its calls take this API's.
+     */
+    importOptions: (connection: string) =>
+      call<ImportOptions>(`/import-options?${q({ connection })}`),
+    /**
+     * Opens an import: the server holds a connection for it from here to importEnd. A request
+     * cut by `signal` may have opened one all the same, which nothing here can then name.
+     */
+    importStart: (request: ImportStartRequest, signal?: AbortSignal) =>
+      call<ImportStarted>('/import-start', request, signal),
+    /**
+     * Sends one batch of an import's statements, as `encodeFrames` wrote it (null for a batch
+     * that only leaves a statement out), and gives the answer's lines as they arrive.
+     *
+     * Never sent again from here, whatever went wrong: a batch whose answer was lost may be
+     * running all the same. Whoever calls asks importStatus where the import is.
+     */
+    importRun: async function* (
+      query: ImportRunQuery,
+      body: Uint8Array<ArrayBuffer> | null,
+      signal?: AbortSignal,
+    ): AsyncGenerator<ImportLine, void, void> {
+      const response = await fetch(`${config.api}/import-run?${q(runParameters(query))}`, {
+        method: 'POST',
+        headers: {
+          'x-db-admin': '1',
+          ...(body ? { 'content-type': 'application/octet-stream' } : {}),
+        },
+        body,
+        credentials: 'same-origin',
+        signal,
+      })
+      if (!response.ok) throw await failure(response)
+      for await (const line of ndjson(response, IMPORT_LINE_CHARS)) yield line as ImportLine
+    },
+    /** Where an import is, from the server's memory: asking runs nothing on the database. */
+    importStatus: (connection: string, id: string, signal?: AbortSignal) =>
+      call<ImportStatus>(`/import-status?${q({ connection, import: id })}`, undefined, signal),
+    /** Ends an import: what runs is stopped, what is open is rolled back. */
+    importEnd: (connection: string, id: string, signal?: AbortSignal) =>
+      call<ImportEnded>('/import-end', { connection, import: id }, signal),
+    /**
+     * Ends the viewer's import that is open on the connection, as importEnd does, for a window
+     * that hasn't its id: the server finds it by who asks. With none open it is refused as an
+     * import nobody knows (404 `unknown-import`).
+     */
+    importEndOpen: (connection: string, signal?: AbortSignal) =>
+      call<ImportEnded>('/import-end', { connection, current: true }, signal),
   }
   return api
+}
+
+/**
+ * The refusal in what was answered, when the API wrote it: a code and a message, both text. A
+ * proxy can answer in the API's place, in JSON too, and nothing of that is taken as the API's.
+ */
+function refusalIn(answer: unknown): Refusal | undefined {
+  const error = (answer as { error?: unknown } | null)?.error
+  if (typeof error !== 'object' || error === null) return undefined
+  const { code, message } = error as Partial<Refusal>
+  return typeof code === 'string' && typeof message === 'string' ? (error as Refusal) : undefined
 }
 
 /** Tries `work` again, twice, after a network failure or a server error: an upload goes on. */
@@ -302,22 +375,57 @@ async function retried(work: () => Promise<void>): Promise<void> {
   }
 }
 
-/** A response's lines of JSON, each as it arrives. */
-async function* ndjson(response: Response): AsyncGenerator<unknown> {
+/**
+ * A line of import-run's answer at most, in characters. The longest holds one error message of
+ * the database's; what goes on longer without a line's end isn't the API's answer.
+ */
+const IMPORT_LINE_CHARS = 65_536
+
+/** A batch's place in the file and how it was split, as import-run takes them in its URL. */
+function runParameters(query: ImportRunQuery): Record<string, string> {
+  const { connection, start, count, nbe, aq, skip } = query
+  return {
+    connection,
+    import: query.import,
+    start: String(start),
+    count: String(count),
+    nbe: String(nbe),
+    aq: String(aq),
+    ...(skip === undefined ? {} : { skip: String(skip) }),
+  }
+}
+
+/**
+ * A response's lines of JSON, each as it arrives. It throws for a line that isn't JSON, and
+ * with `mostChars`, for one longer than that, wherever it ends: no more of a line than that is
+ * ever kept or parsed. What has arrived and not been looked at yet is one piece of the answer.
+ */
+export async function* ndjson(response: Response, mostChars = Infinity): AsyncGenerator<unknown> {
   const reader = response.body!.pipeThrough(new TextDecoderStream()).getReader()
-  let buffer = ''
+  /** The start of a line whose end hasn't come. */
+  let kept = ''
+  /** `kept` with `piece` from `from` to `to` after it, unless that is too long a line. */
+  const withMore = (piece: string, from: number, to: number): string => {
+    if (kept.length + to - from > mostChars) {
+      throw new Error(
+        `A line of the answer is longer than ${mostChars.toLocaleString('en')} characters.`,
+      )
+    }
+    return kept + piece.slice(from, to)
+  }
   for (;;) {
-    const { done, value } = await reader.read()
-    if (value) buffer += value
-    let end
-    while ((end = buffer.indexOf('\n')) !== -1) {
-      const line = buffer.slice(0, end).trim()
-      buffer = buffer.slice(end + 1)
+    const { done, value: piece = '' } = await reader.read()
+    let from = 0
+    for (let end = piece.indexOf('\n'); end !== -1; end = piece.indexOf('\n', from)) {
+      const line = withMore(piece, from, end).trim()
+      kept = ''
+      from = end + 1
       if (line) yield JSON.parse(line)
     }
+    kept = withMore(piece, from, piece.length)
     if (done) break
   }
-  if (buffer.trim()) yield JSON.parse(buffer)
+  if (kept.trim()) yield JSON.parse(kept)
 }
 
 export type Api = ReturnType<typeof createApi>

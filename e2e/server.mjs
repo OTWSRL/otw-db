@@ -1,20 +1,37 @@
-// The e2e server: PostgreSQL in Docker (or E2E_POSTGRES_URL), seeded, a SQLite file, and OTW DB's
-// built standalone server in front of them with a known token. Playwright starts and stops it.
+// The e2e server: PostgreSQL and MariaDB in Docker (or E2E_POSTGRES_URL and E2E_MARIADB_URL),
+// seeded, a SQLite file, and OTW DB's built standalone server in front of them with a known
+// token. Playwright starts and stops it.
 import { mkdtempSync, readFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
 import { startServer } from '@otwdesign/db-node/cli'
 import { connectionsFromEnv } from '@otwdesign/db-core'
+import { loginUrl, startMariaDb } from './mariadb.mjs'
 import { startPostgres } from './postgres.mjs'
 
 const PORT = Number(process.env.E2E_PORT ?? 3472)
 const TOKEN = process.env.E2E_TOKEN ?? 'e2e-token'
-// And another database on the same server, for the database picker.
-const url = await startPostgres(readFileSync(new URL('./seed.sql', import.meta.url), 'utf8'), {
-  archive: `CREATE TABLE public.letters (id integer PRIMARY KEY, sender text NOT NULL);
+// Both servers start at once. PostgreSQL has another database on the same server, for the
+// database picker. MariaDB is what SQL files are imported into: `shop`, and `depot` beside it for
+// a file to leave to. Its login `clerk` may read and add rows in `shop` and nothing else: an
+// import says before it runs what such a login may not run.
+const CLERK = { name: 'clerk', password: 'e2e-clerk' }
+const [url, shop] = await Promise.all([
+  startPostgres(readFileSync(new URL('./seed.sql', import.meta.url), 'utf8'), {
+    archive: `CREATE TABLE public.letters (id integer PRIMARY KEY, sender text NOT NULL);
     INSERT INTO public.letters VALUES (1, 'Ada'), (2, 'Grace');`,
-})
+  }),
+  startMariaDb(
+    'shop',
+    {
+      shop: `CREATE TABLE customers (id INT PRIMARY KEY, name VARCHAR(40) NOT NULL);
+    INSERT INTO customers VALUES (1, 'Ada'), (2, 'Grace');`,
+      depot: '',
+    },
+    { [CLERK.name]: { password: CLERK.password, grants: ['SELECT, INSERT ON `shop`.*'] } },
+  ),
+])
 
 // A SQLite file beside it, for the same app on another database.
 const notes = join(mkdtempSync(join(tmpdir(), 'otw-db-e2e-')), 'notes.db')
@@ -40,6 +57,25 @@ const connections = connectionsFromEnv({
   DB_ADMIN_OPS_LABEL: 'Operations',
   DB_ADMIN_OPS_TAG: 'production',
   DB_ADMIN_OPS_DATABASES: 'one',
+  DB_ADMIN_SHOP_URL: shop,
+  DB_ADMIN_SHOP_ACCESS: 'write',
+  DB_ADMIN_SHOP_LABEL: 'Shop',
+  DB_ADMIN_SHOP_TAG: 'production',
+  // The same database through a connection of its own, for the test that changes the server's
+  // sql_mode: the sessions opened meanwhile keep that mode, and no other test is given one.
+  DB_ADMIN_SHOP_MODES_URL: shop,
+  DB_ADMIN_SHOP_MODES_ACCESS: 'write',
+  DB_ADMIN_SHOP_MODES_LABEL: 'Shop (another sql_mode)',
+  DB_ADMIN_SHOP_MODES_TAG: 'production',
+  // The same database as a login with few grants. Not tagged production: its import asks no
+  // second question.
+  DB_ADMIN_SHOP_FEW_URL: loginUrl(shop, CLERK.name, CLERK.password),
+  DB_ADMIN_SHOP_FEW_ACCESS: 'write',
+  DB_ADMIN_SHOP_FEW_LABEL: 'Shop (few grants)',
+  DB_ADMIN_SHOP_FEW_TAG: 'development',
+  DB_ADMIN_SHOP_RO_URL: shop,
+  DB_ADMIN_SHOP_RO_LABEL: 'Shop (read-only)',
+  DB_ADMIN_SHOP_RO_TAG: 'staging',
 })
 await startServer({ connections, port: PORT, token: TOKEN })
 console.log(`e2e server on http://127.0.0.1:${PORT}`)

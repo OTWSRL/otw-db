@@ -1042,16 +1042,19 @@ kbd {
   color: var(--text);
   margin-bottom: -1px;
 }
-.backup .dialog-body {
+.backup .dialog-body,
+.import .dialog-body {
   display: grid;
   gap: 10px;
   max-height: min(60vh, 520px);
   overflow: auto;
 }
-.backup .notice {
+.backup .notice,
+.import .notice {
   margin: 0;
 }
-.backup p {
+.backup p,
+.import p {
   margin: 0;
 }
 .muted {
@@ -1102,4 +1105,56 @@ kbd {
 .progress progress {
   width: 100%;
   accent-color: var(--accent);
+}
+
+/* Import SQL */
+
+.dialog.import {
+  width: min(620px, calc(100vw - 32px));
+}
+.dialog.import:focus {
+  outline: none;
+}
+.import .dialog-body {
+  max-height: min(70vh, 640px);
+}
+.import .dialog-body h2 {
+  margin: 0;
+}
+.import-summary {
+  display: grid;
+  gap: 10px;
+}
+.import-tables {
+  max-height: 140px;
+  margin: 0;
+  padding: 6px 8px 6px 24px;
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  overflow: auto;
+}
+.import .notice code,
+.import .notice pre {
+  font-family: var(--mono);
+  font-size: 11.5px;
+  word-break: break-all;
+}
+.import .notice pre {
+  max-height: 96px;
+  margin: 6px 0 0;
+  background: transparent;
+  padding: 0;
+  color: var(--text);
+}
+.import .agree {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin-top: 6px;
+  font-weight: 600;
+}
+.import .notice-actions {
+  display: flex;
+  justify-content: flex-end;
+  margin-top: 8px;
 }

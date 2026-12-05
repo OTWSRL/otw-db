@@ -104,6 +104,8 @@ export default async function setup(project: TestProject) {
     }),
   )
   return () => {
-    for (const name of started) docker('rm', '-f', name)
+    // With its volume: `--rm` would take the data volume too, but a forced removal gets there
+    // first and leaves it, about 160 MB a server a run, until the disk Docker has is full.
+    for (const name of started) docker('rm', '-f', '-v', name)
   }
 }

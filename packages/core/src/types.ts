@@ -52,6 +52,11 @@ export interface Capabilities {
    * them with `session()`.
    */
   backup?: boolean
+  /**
+   * SQL files imported a statement at a time, as the `mysql` client runs them: MySQL and MariaDB.
+   * The API sets it: a driver offers them with `importer()`.
+   */
+  import?: boolean
 }
 
 /** What a schema-tree entry is: SQLite and MySQL have tables and views, PostgreSQL the rest too. */
@@ -317,6 +322,16 @@ export interface Driver {
    * database in the host's own process) doesn't.
    */
   readonly pgUrl?: string
+  /**
+   * A connection of its own for one import of an SQL file, open until its `end()`: what the file
+   * sets, locks and leaves uncommitted stays on it from one statement to the next. MySQL and
+   * MariaDB.
+   *
+   * `idleMs` is the longest the import may sit unused between two statements, in milliseconds
+   * (5 minutes, given none): the server is asked to keep the connection that long and a minute
+   * more, where its own setting would drop it sooner.
+   */
+  importer?(options?: { idleMs?: number }): Promise<Importer>
   close(): Promise<void>
 }
 
@@ -339,6 +354,211 @@ export interface Session {
   inTransaction?(): boolean
 }
 
+/**
+ * One import's connection. It is the file's alone: no other request runs on it, and it never goes
+ * back to a pool. It can't run two statements in one query, whatever the connection's URL says,
+ * and it proved that to itself when it opened.
+ *
+ * A kill names the connection, not a statement: it stops whatever runs there when it arrives. So
+ * while one is on its way, from `stop()` or from a statement's own time limit, nothing else is
+ * sent on the connection: `use()`, `run()` and `state()` reject, and `end()` waits for the kill
+ * to be answered before its rollback. A kill the server takes after the statement has already
+ * ended stops nothing later.
+ */
+export interface Importer {
+  /** The server it reached, and its session as it opened. */
+  readonly target: ImportTarget
+  /**
+   * Selects `database`. The answer's `database` is what the server then says is selected, to
+   * compare with the name the person typed.
+   */
+  use(database: string): Promise<ImportSession>
+  /**
+   * One statement of the file, sent as written and as one query: never split, never prepared (a
+   * `?` or a `:name` is the file's own), and as UTF-8 whatever character set the file has set.
+   * It answers when the server has: with what the statement did, or with the error the server
+   * refused it with, which is an answer and not a rejection. Past `timeoutMs` the statement is
+   * stopped as `stop()` stops it, and answers as refused.
+   *
+   * A statement longer than the server takes in one packet (its `max_allowed_packet`), or than
+   * 16,777,208 bytes, is answered as refused too, with errno 1153, and is not sent: sent, it
+   * would cost the connection. So is a statement the server would read otherwise than the
+   * browser cut it, with errno 1235: one with text beyond ASCII while the file has the session
+   * read statements in gbk, big5, sjis or another set of several bytes a character but UTF-8's,
+   * and any statement at all under swe7 or a set the import doesn't know. Both errors say
+   * `unsent`.
+   *
+   * It answers only once every kill sent while it ran has been answered too, its own time
+   * limit's included: a statement that ends just as it is stopped answers as it ended, and by
+   * then no kill is left on its way to land on the next statement.
+   *
+   * Whatever the server answered for the statement is what `run()` answers, even when the
+   * connection is gone by then: a statement that ran is answered for as run, with `lost` in the
+   * place of the session it could no longer tell (see `ImportRanLast`). Count that statement.
+   *
+   * It rejects only when the server gave the statement no answer: the connection went under it
+   * or before it (a ConnectionError, and then whether it ran is in doubt, unless `end()` says
+   * otherwise), a statement is already running on the connection, a kill is on its way, or the
+   * import has ended.
+   */
+  run(sql: string, options: { timeoutMs: number }): Promise<ImportResult>
+  /**
+   * Asks the server what state the session is in, with a statement that does nothing. For after
+   * a refused statement: an error says nothing of whether the transaction it ran in is still
+   * open, and a deadlock or a lock timeout has rolled it back.
+   */
+  state(): Promise<ImportSession>
+  /**
+   * Stops the statement that is running, with KILL QUERY from a connection of its own, and
+   * answers when the server has taken the kill: the statement's own `run()` then answers, as
+   * refused unless it had already ended. With nothing running it sends nothing, and a second
+   * call while one is on its way waits for that one.
+   */
+  stop(): Promise<void>
+  /**
+   * Rolls back a transaction left open, as the `mysql` client does at the end of a file, and
+   * closes the connection. If a statement is still running, one `stop()` could not end, the
+   * connection is cut under it instead. After it, nothing runs; a second call answers as the
+   * first did.
+   *
+   * It can take long: a statement that runs is stopped first, with ten seconds for the kill's
+   * answer and then two minutes for the statement's own, and the rollback has two minutes.
+   */
+  end(): Promise<ImportClosed>
+  /**
+   * `listener` is told, once, when the connection is gone other than by `end()`: the server
+   * dropped it, or the network did. Straight away if it already is.
+   *
+   * It is told before a `run()` that was waiting answers. That `run()` still answers, or
+   * rejects, and what it answers still counts: a statement the server had answered for is
+   * answered for as it ran, with the same error as its `lost`.
+   */
+  onLost(listener: (error: Error) => void): void
+}
+
+/** The server an import's connection reached. */
+export interface ImportTarget {
+  /** `MySQL` or `MariaDB`. */
+  product: string
+  /** Such as `8.4.3` or `11.4.2`. */
+  version: string
+  /**
+   * The connection's id on the server, CONNECTION_ID(): what PROCESSLIST shows and KILL names.
+   * After a restart, a new import can wait until this one has gone from the server.
+   */
+  thread: number
+  /** The session's sql_mode as it opened, whole. */
+  sqlMode: string
+}
+
+/**
+ * An import's session after a statement, as the server reports it with the statement's result:
+ * never worked out from the statements' text.
+ */
+export interface ImportSession {
+  /** A transaction is open. */
+  inTransaction: boolean
+  /** sql_mode has NO_BACKSLASH_ESCAPES: a backslash in a string is a backslash. */
+  noBackslashEscapes: boolean
+  /** sql_mode has ANSI_QUOTES: double quotes hold a name, not a string. */
+  ansiQuotes: boolean
+  /** The database selected, which a `USE` in the file changes; null with none. */
+  database: string | null
+  /**
+   * The character set the session reads statements in (character_set_client), by its name in
+   * small letters, which a `SET NAMES` in the file changes.
+   */
+  characterSet: string
+}
+
+/**
+ * What one statement of an import did, or the error the server refused it with. Tell them apart
+ * by `error`, and then by `lost`.
+ */
+export type ImportResult = ImportRan | ImportRanLast | ImportRefused
+
+/** What a statement that ran did, as the server answered for it. */
+export interface ImportDone {
+  /** Rows it changed, as the server counts them; 0 for a statement that changes none. */
+  affected: number
+  /**
+   * How many warnings the server raised. Always 0 for a statement that returned rows: mysql2
+   * does not pass on the count that ends them.
+   */
+  warnings: number
+  /**
+   * Rows it returned, counted and dropped as they arrived: an import shows no results. A
+   * statement that is nothing on this server, such as a versioned comment for another (errno
+   * 1065), ran with nothing changed and nothing returned.
+   */
+  rows: number
+}
+
+/** A statement that ran, and the session after it. */
+export interface ImportRan extends ImportDone, ImportSession {
+  error?: undefined
+  lost?: undefined
+}
+
+/**
+ * A statement that ran, and the last one this connection will: the connection went after the
+ * server had answered for it, before it could say what its session then was. The statement is
+ * done, as much as any that ran, and counts; nothing after it can be split or sent.
+ *
+ * Whether it is kept is the server's to say, as after any lost connection: outside a
+ * transaction it is, and inside one it went with the transaction.
+ */
+export interface ImportRanLast extends ImportDone {
+  error?: undefined
+  /** Why the connection is gone: the error `onLost` listeners were told, and later calls reject with. */
+  lost: Error
+}
+
+/** A statement the server refused, or one that was stopped. `state()` tells the session after it. */
+export interface ImportRefused {
+  error: ImportError
+}
+
+/** The server's error, as the `mysql` client prints it: `ERROR 1062 (23000): Duplicate entry`. */
+export interface ImportError {
+  /** The server's error number, such as 1062; 1317 for a statement that was stopped. */
+  errno: number
+  /** Its SQLSTATE, such as `23000`. */
+  code: string
+  message: string
+  /**
+   * The import refused the statement itself and never sent it, with the server's number for
+   * such a refusal (1153, too long; 1235, a character set that would read it otherwise): the
+   * server changed nothing. Absent on every error the server gave.
+   */
+  unsent?: true
+}
+
+/** How an import's connection closed. */
+export interface ImportClosed {
+  /**
+   * What became of a transaction the file left open, as far as the server said:
+   * - `none`: none was open when the server was asked, at the end.
+   * - `rolled-back`: one was open, and the server took the rollback.
+   * - `abandoned`: the connection went, or was closed, with no rollback taken: it was lost
+   *   before the server could be asked, or the server refused, as it does inside an XA
+   *   transaction. Whether one was still open by then is not known here. A server undoes what
+   *   is open on a connection that goes, with one exception: an XA transaction already
+   *   prepared stays, locks and all, until an `XA COMMIT` or `XA ROLLBACK` names it (`XA
+   *   RECOVER` lists those).
+   *
+   * MySQL takes a transaction off its connection at `XA PREPARE` (8.0.29 on, unless
+   * `xa_detach_on_prepare` is off): from then on none is open here, and it is the server's.
+   */
+  transaction: 'none' | 'rolled-back' | 'abandoned'
+  /**
+   * A statement of the file's was still unanswered when the connection went, or was cut under
+   * it: whether that statement finished is not known. False when every statement sent was
+   * answered, a last one `run()` answered for with `lost` included.
+   */
+  inDoubt: boolean
+}
+
 /** Who is asking, as the host's `authorize()` says. */
 export interface Viewer {
   /** Recorded in the audit log, such as a user id or an email. */
@@ -357,11 +577,108 @@ export interface AuditEvent {
   connection: string
   /** The database it ran on, when it wasn't the connection's own. */
   database?: string
-  action: 'query' | 'rows' | 'count' | 'apply' | 'export' | 'cancel' | 'backup' | 'restore'
-  /** The SQL run, or for `rows`, the table read. */
+  action:
+    'query' | 'rows' | 'count' | 'apply' | 'export' | 'cancel' | 'backup' | 'restore' | 'import'
+  /**
+   * The SQL run, or for `rows`, the table read. For `import`, a batch's statements, each ended
+   * with `;` and a new line, logged before the first is sent. The other events of an import say
+   * in words what they are about.
+   *
+   * An import's statements are each whole, a `CREATE USER` with its password included. One kind
+   * is shortened, to keep a dump's rows out of the log: an INSERT or REPLACE of more than 1,024
+   * characters, not counting white space around it and between its first words, that is nothing
+   * but rows of plain values. It is logged as its start,
+   * `… [its length in bytes, sha256 its SHA-256] …`, and its end:
+   * - its start is 256 characters from its first word, with the words up to the table's name
+   *   one space apart, whatever white space the file has before and between them, so it always
+   *   says which table;
+   * - its end is the last 256 characters before any white space it ends on.
+   *
+   * Nothing but rows means: after the table's name, the columns' names in brackets or none,
+   * `VALUES`, and rows of numbers, strings in single quotes, `NULL`, `TRUE`, `FALSE`, `DEFAULT`
+   * and hex or bit values, as mysqldump writes them, to the statement's last character. An
+   * INSERT or REPLACE with anything else in it is whole: a `SELECT`, a function, a variable or
+   * another column in a row, `SET`, `ON DUPLICATE KEY UPDATE`, `RETURNING`, a comment anywhere.
+   * So what is left out of the log is data the file holds, never something the statement read
+   * from the server. It is whole, too:
+   * - when the table's name can't be read, or doesn't end within what is logged of the start;
+   * - when a string or a name in backticks could end elsewhere in a character set the file
+   *   chose (`SET NAMES gbk`): a backtick, or backslashes before a quote, right after a
+   *   character beyond ASCII. A table or a column named so has all its rows in the log.
+   */
   statement: string
   durationMs: number
   /** Rows returned or changed. */
   rows?: number
   error?: string
+  /** For `import`: which import, and which part of it. */
+  import?: ImportAudit
+}
+
+/**
+ * What an audit event says of an import. Every event of one import has its `thread`, and the
+ * event's `database` is the one the import started in.
+ */
+export type ImportAudit = ImportAuditStart | ImportAuditBatch | ImportAuditEnd
+
+/** An import was opened: its connection is made, and nothing of the file has run. */
+export interface ImportAuditStart {
+  step: 'start'
+  /** The import's connection on the server, CONNECTION_ID(). */
+  thread: number
+  /** The file as the browser said it is: the server never sees it whole. */
+  file: {
+    name: string
+    /** In bytes, as chosen: a `.sql.gz`'s compressed size. */
+    size: number
+    /** How many statements the browser's check counted. */
+    statements: number
+  }
+}
+
+/**
+ * A batch of an import. It is logged twice: before its first statement is sent, with its
+ * statements as the event's `statement`, and when it ends, with `ended`, `done` and the rows it
+ * changed.
+ */
+export interface ImportAuditBatch {
+  step: 'batch'
+  thread: number
+  /** The number of the batch's first statement in the file, counting from 1. */
+  start: number
+  /** How many statements the batch holds. */
+  count: number
+  /**
+   * The number of a refused statement the batch leaves out, when the person chose to skip it:
+   * it is in none of the batch's statements, and counts as done with those before it.
+   */
+  skip?: number
+  /**
+   * Absent before the batch runs. Then how it ended: `done`, nothing in it failed; `failed`, a
+   * statement was refused (the event's `error`); `lost`, the connection went; `stopped`, the
+   * import was ended while it ran.
+   */
+  ended?: 'done' | 'failed' | 'lost' | 'stopped'
+  /** With `ended`: the number of the last statement done, which the next batch starts after. */
+  done?: number
+}
+
+/** An import was closed, and its connection with it. */
+export interface ImportAuditEnd {
+  step: 'end'
+  thread: number
+  /**
+   * Why: `asked`, by import-end; `failed`, a statement was refused and the import could not go
+   * on after it; `pause`, nobody chose in time after a refused statement; `idle`, no request
+   * came for it in time; `unheard`, the request that opened it had gone before it could be
+   * answered, so nobody could have named it; `closed`, the host closed the tool; `lost`, the
+   * connection went.
+   */
+  why: 'asked' | 'failed' | 'pause' | 'idle' | 'unheard' | 'closed' | 'lost'
+  /** The number of the last statement done. */
+  done: number
+  /** A transaction the file left open was rolled back. */
+  rolledBack: boolean
+  /** The statement that was running and would not stop: whether it finished is not known. */
+  doubt?: number
 }

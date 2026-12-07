@@ -89,7 +89,7 @@ export function setup(cms: PluginContext): void {
 
 export default definePlugin({
   id: 'db',
-  version: '1.5.0',
+  version: '1.6.0',
   name: 'Database',
   icon: ICON,
   description:

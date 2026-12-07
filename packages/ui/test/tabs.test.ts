@@ -74,6 +74,44 @@ describe('tabsReducer', () => {
   })
 })
 
+describe('a table’s view', () => {
+  it('opens a table on the view asked for, data unless it says', () => {
+    const state = run(
+      { type: 'open-table', schema: 's', table: 'made', view: 'structure' },
+      { type: 'open-table', schema: 's', table: 'other' },
+    )
+    expect(state.tabs).toEqual([
+      { id: 'table:s.made', kind: 'table', schema: 's', table: 'made', view: 'structure' },
+      { id: 'table:s.other', kind: 'table', schema: 's', table: 'other' },
+    ])
+  })
+
+  it('turns a table’s tab that is open to the view asked for, and keeps it where none is', () => {
+    const opened = run(
+      { type: 'open-table', schema: 's', table: 't' },
+      { type: 'new-query' },
+      { type: 'open-table', schema: 's', table: 't', view: 'structure' },
+    )
+    expect(opened.tabs[0]).toMatchObject({ view: 'structure' })
+    expect(opened.active).toBe('table:s.t')
+    expect(
+      tabsReducer(opened, { type: 'open-table', schema: 's', table: 't' }).tabs[0],
+    ).toMatchObject({ view: 'structure' })
+  })
+
+  it('changes with the tab’s own Data and Structure, and is remembered with it', () => {
+    const state = run(
+      { type: 'open-table', schema: 's', table: 't' },
+      { type: 'view', id: 'table:s.t', view: 'structure' },
+      { type: 'new-query' },
+      { type: 'view', id: 'query:1', view: 'structure' },
+    )
+    expect(state.tabs[0]).toMatchObject({ view: 'structure' })
+    expect(state.tabs[1]).not.toHaveProperty('view')
+    expect(run({ type: 'view', id: 'table:s.none', view: 'data' })).toEqual(EMPTY_TABS)
+  })
+})
+
 describe('saved tabs', () => {
   function memory(): Storage {
     const items = new Map<string, string>()

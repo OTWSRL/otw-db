@@ -101,3 +101,21 @@ describe('createApi for an import', () => {
     expect(given[0]).toMatchObject({ method: 'POST', signal })
   })
 })
+
+describe('createApi for the New dialog', () => {
+  it('asks what may be made, and plans and runs a create, none taking the database the API is on', async () => {
+    answer({ may: {}, statements: [], plan: 'p', notes: [], outcomes: [] })
+    const api = createApi({ api: '/db/api' }, () => {}, 'arena_live')
+    const make = { kind: 'database' as const, name: 'shop2', collation: 'utf8mb4_bin' }
+    await api.createOptions('main')
+    await api.createOptions('main', true)
+    await api.createPlan({ connection: 'main', make, dryRun: true })
+    await api.createRun({ connection: 'main', make, plan: 'p' })
+    expect(sent).toEqual([
+      { url: '/db/api/create-options?connection=main', body: undefined },
+      { url: '/db/api/create-options?connection=main&lists=1', body: undefined },
+      { url: '/db/api/create', body: { connection: 'main', make, dryRun: true } },
+      { url: '/db/api/create', body: { connection: 'main', make, plan: 'p' } },
+    ])
+  })
+})

@@ -1,4 +1,4 @@
-import { useMemo, useState } from 'react'
+import { useState } from 'react'
 import type { TableSummary } from '../api.ts'
 import type { HistoryEntry } from '../history.ts'
 import { Icon, kindIcon } from '../ui/icons.tsx'
@@ -12,6 +12,8 @@ const GROUPS: readonly { kinds: readonly string[]; title: string }[] = [
 
 interface Props {
   tables: readonly TableSummary[] | null
+  /** The schemas to choose from: those of the tables, and where the server lists them its empty ones. */
+  schemas: readonly string[]
   schema: string
   onSchema(schema: string): void
   current: { schema: string; table: string } | null
@@ -21,10 +23,18 @@ interface Props {
 }
 
 /** The left sidebar: a schema, a search, the schema's tables by kind; or the SQL history. */
-export function Sidebar({ tables, schema, onSchema, current, onOpen, history, onHistory }: Props) {
+export function Sidebar({
+  tables,
+  schemas,
+  schema,
+  onSchema,
+  current,
+  onOpen,
+  history,
+  onHistory,
+}: Props) {
   const [search, setSearch] = useState('')
   const [pane, setPane] = useState<'items' | 'history'>('items')
-  const schemas = useMemo(() => [...new Set((tables ?? []).map((t) => t.schema))], [tables])
   const needle = search.trim().toLowerCase()
   const shown = (tables ?? []).filter(
     (t) => t.schema === schema && (!needle || t.name.toLowerCase().includes(needle)),

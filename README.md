@@ -34,13 +34,20 @@ a window with the schema's tables in a sidebar, tabs for tables and SQL editors,
   with its own result; errors point at their line and column; Cancel stops the query on the server.
   Writes on a `production` connection ask first.
 - **Databases:** a PostgreSQL connection opens any of its server's databases its login may connect
-  to. Click the database's name in the toolbar, or ⌘K, and type a few letters of another.
+  to. Click the database's name in the toolbar, or ⌘K, and type a few letters of another. On MySQL
+  and MariaDB the server's databases are the sidebar's schemas: every one the login sees, empty ones
+  too, the connection's own first. A connection pinned with `databases: 'one'` adds no empty one but
+  its own; the tables of the others its login reads still show, as the SQL editor reads them.
 - **Backups:** the toolbar's Back up and restore downloads a PostgreSQL database's schemas as a
   `.sql.gz`, and restores one, on any host, Vercel included. Where the server has `pg_dump`, it can
   make pg_dump's `.dump` too. See [Backups](#backups).
 - **Import SQL:** the toolbar's Import SQL runs a `.sql` or `.sql.gz` file, such as phpMyAdmin's
   export or a `mysqldump`, on a MySQL or MariaDB connection: a statement at a time, as the `mysql`
   client does, after a check that runs nothing. See [Importing SQL](#importing-sql).
+- **New:** the toolbar's New makes an empty database on a MySQL or MariaDB connection, from a name
+  and a collation; a login with a password and what it may do in databases; or a table, from its
+  columns and keys; each after a Review of the exact statements. See
+  [Making databases, users and tables](#making-databases-users-and-tables).
 - **Shortcuts:** ⌘P open a table, ⌘K open another database, ⌘E new SQL editor, ⌘R refresh, ⌘F
   filter, ⌥W close the tab (a browser keeps ⌘W), ⌘[ and ⌘] switch tabs. Ctrl instead of ⌘ off a
   Mac.
@@ -510,6 +517,190 @@ the import is, and goes on from there. It never sends a batch a second time on i
   4 and a half minutes, while a statement that won't stop is waited for: an answer the proxy cuts
   then is asked about the same way.
 
+## Making databases, users and tables
+
+The toolbar's **New** (MySQL and MariaDB connections) makes an empty database from a name and a
+collation. The server's own collation is chosen; the others of its character set are in the list,
+and those of every other set behind a tick. **Review** shows the statement the server wrote from
+those fields, `CREATE DATABASE` with the name in backticks; **Create** runs it, and Done shows
+what the server answered. The sidebar then shows the database, empty. On a `production`
+connection the Review asks "Create on production?" first.
+
+New is there for a write viewer whose login may create a database, a user or a table by its
+grants. A database takes `CREATE` on everything, on a pattern of names (`user\_%`, as cPanel
+grants it), or on a name no database has yet, which the login may create by that name alone: the
+form then says which names. That reading is a help, not a guard. Where it says the server is
+likely to refuse (the name is taken, or the grants don't cover it), the Review says so, the
+button reads Create anyway, and the server decides. Where the grants can't be read, New says why
+and offers nothing. A connection pinned with `databases: 'one'` makes no other database and no
+user, and makes tables in its own database alone. Before anything is sent the tool refuses a name
+that is one of the server's own (`mysql`, `sys`, `information_schema`, `performance_schema`, in
+any case), or that is empty, longer than 64 characters, starts or ends with a space of any kind,
+or holds control, formatting, invisible (a soft hyphen, a variation selector) or emoji
+characters. It never writes `IF NOT EXISTS`: a name that is taken is the server's to refuse.
+
+The browser sends fields, never SQL. The run builds the statement again and runs nothing if it
+isn't the one shown (409, `plan-changed`); the Review then shows it anew. It runs on a connection
+of its own, as an import's statements do, and stops at the first the server refuses. Two creates
+run at once on a connection, all viewers together; another is refused (409, `create-limit`). The
+audit log has an action of its own, `create`: every statement before the first is sent, as it is
+sent (its strings quoted as the run's own session reads them, a password as `<password>`), then
+each one's outcome. That is ran, refused, not run, or in doubt: stopped at the time limit, or under a
+lost connection, so whether it ran isn't known. One the connection was lost before is not run:
+it was never sent. Like an import, it isn't all or nothing: MySQL
+keeps each statement that ran.
+
+### Users
+
+New's **User** form makes a login, where the login's grants allow it (`CREATE USER`, or `INSERT`
+on everything):
+
+- **Name**, as the server keeps it: 32 characters at most on MySQL 8.4, 128 on MariaDB 11.4. A
+  name another app signs in with, made here at a narrower host, takes that app's connections from
+  there. The tool refuses the name its own login has, which would lock it out the same way.
+- **Host**: where the tool connects from, as the server sees it (`USER()`), is chosen; or
+  `localhost` (over the socket alone where the server skips name resolution), any host (`%`), or
+  one typed: a name, an address, a netmask or a pattern, 255 characters at most.
+- **Password**: 24 characters made in the browser (`crypto.getRandomValues`, letters, digits and
+  `-_.~`, one of each kind, which MySQL's `validate_password` at MEDIUM takes and a URL or `.env`
+  file takes as it is), or one typed, 128 characters at most and no control characters, which
+  the form says at the field before the Review and the server checks again. It is in no storage
+  and no log; Done shows it once, with Copy.
+- **Databases**: none; a new database of the user's name, with every privilege; or databases the
+  server lists, up to 16, each with Read, Read and write rows, Everything, or ticks in
+  phpMyAdmin's groups (Data, Structure, Administration). What the tool's login can't pass on
+  there (it lacks the privilege, or `GRANT OPTION`) is greyed, and so is the new database where
+  the login may create none, or pass on every privilege in none it makes, with why. A row with
+  nothing ticked says so beside it, and one moved to another database starts again from Read
+  where nothing it had is left.
+
+The statements run in this order: `CREATE USER` first, so that its usual refusals (the login is
+there, the password policy) leave nothing made; the database of its name; on MariaDB, a `SET
+SESSION sql_mode` that adds `NO_AUTO_CREATE_USER`, so that a `GRANT` the tool runs never makes
+a login with no password; then the `GRANT`s. Never `IF NOT EXISTS` or `OR REPLACE`: a login that is there is
+left as it was. Each database's name in a `GRANT` is escaped (`shop\_eu`), as both servers read
+it as a pattern and `shop_eu` would grant `shopXeu` too; on MySQL with `partial_revokes` on, it
+goes as it is, which the server reads as a name, and the Review says it becomes a pattern if
+`partial_revokes` is turned off.
+
+What it sends of the password:
+
+- The browser sends it with the run alone; a dry run that carries one is refused (400). The
+  statements shown, logged and answered have `<password>` in its place, which both servers refuse
+  (1064) if a statement is pasted as it is.
+- **MySQL** is sent `IDENTIFIED BY '…'`, quoted as the run's own connection reads strings
+  (`NO_BACKSLASH_ESCAPES` or not), and keeps it out of its logs.
+- **MariaDB** is sent its `mysql_native_password` hash (`IDENTIFIED BY PASSWORD '*…'`), so its
+  binary log, general log and replicas get the hash alone. Where a password-validation plugin is
+  on (`simple_password_check`, `cracklib_password_check`), which refuses a hash, the text goes,
+  and the Review says the server's logs keep it.
+- A refusal of `CREATE USER` is told in the tool's own words for its error number (1396, the
+  login is there; 1819, the password policy; 1044, 1045, 1227, 1290, 1470, 1524), never the
+  server's message, which quotes the statement near the error.
+
+Done lists each statement as ran, refused, not run or in doubt. Where `CREATE USER` was refused,
+nothing was made and the form comes back. Where it ran and a later statement didn't, those that
+didn't run can open in a SQL editor, never `CREATE USER` itself. The editor runs each statement
+on a connection of its own, without the run's `NO_AUTO_CREATE_USER`: on MariaDB, Done says that
+where the server's `sql_mode` lacks it, a `GRANT` to a login that is gone by then makes it again
+with no password. While the statements run and while Done shows the password, leaving the page
+asks first, and the browser's Back is held where the browser lets a page hold it (the
+Navigation API). Where the page has no clipboard (http at a LAN address), Copy says to select
+it and copy it by hand. After a database's Done, **New user for it** opens the User form for it.
+
+**What it can't do.** It only creates: no change to a login or a table that is there, no
+dropping, no listing of logins. No global privileges, `GRANT OPTION`, roles, authentication
+plugins, TLS requirements, limits or wildcard grants. It isn't all or nothing, and it isn't a guard: the SQL
+editor runs the same statements, and the reading of the grants can be wrong either way. The
+password reaches the database server (on MariaDB as a weak SHA1 hash), and a login made here works
+outside the tool and its audit log.
+
+So a connection whose login has `CREATE USER` (or `INSERT` on everything) and `GRANT OPTION` lets
+any of its write viewers make logins with passwords they know, which outlive their access to the
+tool. Give read connections a login that may only `SELECT`. A connection pinned with
+`databases: 'one'` makes no users in New, but the pin is no boundary in the SQL editor.
+
+### Tables
+
+New's **Table** form makes a table, where the login may `CREATE` in a database:
+
+- **Database**: the sidebar's, where the login may create there, else none chosen; those it may
+  not create in are greyed. On a pinned connection, its own alone.
+- **Name**, and **columns**, 100 at most, the first `id BIGINT UNSIGNED`, the primary key,
+  AUTO_INCREMENT. Each has a name, a type, its length or values, and what its type takes:
+  unsigned and auto-increment for whole numbers, null, a default (none, NULL, a value, or now for
+  DATETIME and TIMESTAMP), on update now, and an index or a unique index of its own. The primary
+  key is one column or several, in the columns' order, which each row's Move up and Move down
+  change. What a column's other choices rule out is greyed, with why beside it: Null with
+  auto-increment; the primary key and an index on TEXT, BLOB, JSON, or a VARCHAR or VARBINARY too
+  long for an index. A length is held to what the type takes, a VARCHAR's to what the database's
+  character set holds in a column (16,383 characters in utf8mb4), and said at the column.
+- **Types**, by the server's product and version: TINYINT to BIGINT, DECIMAL, FLOAT, DOUBLE, DATE,
+  TIME, DATETIME, TIMESTAMP, YEAR, CHAR, VARCHAR, the TEXTs, ENUM, SET, BINARY, VARBINARY, the
+  BLOBs and JSON; on MariaDB, UUID (10.7), INET4 (10.10) and INET6 (10.5) too. No BIT, and no
+  display widths.
+
+It writes `CREATE TABLE` with every name in backticks and every column `NULL` or `NOT NULL`: a
+number's default as it is, text quoted, TEXT's, BLOB's and JSON's as an expression (`DEFAULT
+('…')`), now as `CURRENT_TIMESTAMP(n)` at the column's precision; the primary key and each index
+after the columns. A string is quoted as the SQL editor's session reads strings, and sent as the
+run's own connection reads them (`NO_BACKSLASH_ESCAPES` or not), and logged as sent. No engine,
+character set or collation: the database's. Never `IF NOT EXISTS`: a table that is there is the
+server's to refuse, which the Review says first. After it, the sidebar shows its database and the
+table opens on its Structure, by its name as the server lists it.
+
+The statement runs with `STRICT_ALL_TABLES` added to its own session's `sql_mode`, the rest kept,
+for that run alone: a server whose own mode isn't strict, as is common on hosting, would make what
+the tool didn't foresee otherwise, unsaid (a VARCHAR too long, a TEXT), and refuses it instead. The
+statement shown and logged is the same. Where the server refuses it (a date it doesn't take as a
+default, a row over 65,535 bytes in all, a name taken), nothing was made: the form comes back as it
+was, the server's error at its top.
+
+Before anything is sent the tool refuses (400): no columns, or over 100; two columns of one name,
+in any case; a primary key's column that takes NULL (MariaDB would take it away unsaid);
+AUTO_INCREMENT on a type not of whole numbers, with a default, twice, first in no key, or on a
+column that takes NULL (both servers make it NOT NULL unsaid); an index on TEXT, BLOB or JSON, a
+CHAR or VARCHAR over 768 characters, or a VARBINARY over 3,072 bytes (MySQL refuses those, and
+MariaDB indexes a part or a hash unsaid); a VARCHAR longer than one column holds in its database's
+character set, 65,532 bytes (16,383 characters in utf8mb4, 21,844 in utf8mb3, 65,532 in latin1),
+or a VARBINARY over 65,532 bytes; a default its type can't hold: a number that isn't one or doesn't
+fit, an ENUM or SET value it hasn't, now outside DATETIME and TIMESTAMP, NULL where NULL isn't
+taken, JSON that isn't JSON or that the server's JSON refuses (a number beyond a double's range,
+half a character escaped, nesting deeper than 100 on MySQL or 31 on MariaDB); a default, or an
+ENUM or SET value, that holds half a character; an ENUM or SET value ending in a space, which the
+server drops, or two the same ignoring case; a type the server lacks; on MySQL with
+`sql_require_primary_key` on, a table without a primary key, unless
+`sql_generate_invisible_primary_key` is on too; with that one on, in a table without a primary key,
+a column named `my_row_id` or one with AUTO_INCREMENT, as MySQL refuses them there; and a database the server doesn't
+list, or one of its own. On MariaDB whose `sql_mode` has `ORACLE`, the Review says it makes a DATE
+a DATETIME, and a BLOB a LONGBLOB. On MySQL with `sql_generate_invisible_primary_key` on, it says
+the server gives a table without a primary key an invisible one of its own, `my_row_id`.
+
+What it can't write (foreign keys, indexes of several columns, full-text indexes, generated
+columns, checks, partitions, an engine, collations, comments), the Review's **Open in a SQL
+editor** opens its statement in a SQL editor, to add there. After a database's Done, **New table**
+opens the Table form in it.
+
+Its endpoints, for a viewer with write access:
+
+- `GET create-options?connection=` answers what the login may make,
+  `{ may: { database, user, table } }`, from `SHOW GRANTS` and the settings that say how the
+  server reads it (`partial_revokes`, `lower_case_table_names`, an active role on MySQL). With
+  `&lists=1` it adds what the forms offer: the server's collations, its own first; its databases,
+  each with the privileges the login holds and may pass on there, and the most it may in one not
+  made yet (`unlisted`); the privileges a user may be granted; `USER()`; `skip_name_resolve`;
+  the longest name and host the server takes; the names alone the login may create databases of,
+  where its grants allow those alone (`creatable`); and the column types (`types`).
+- `POST create` with `{ connection, make: { kind: 'database', name, collation }, dryRun: true }`,
+  or `make: { kind: 'user', name, host, database, grants: [{ database, privileges }] }`, or
+  `make: { kind: 'table', database, name, columns, primaryKey }`, each column with `name`,
+  `type`, `length`, `scale`, `values`, `unsigned`, `nullable`, `default` (`{ kind, value }`),
+  `autoIncrement`, `onUpdateNow` and `index`, answers `{ statements, plan, notes }` and changes
+  nothing. Sent with that `plan` instead of `dryRun` (and a user's `password`), it runs them, and
+  answers each statement's outcome and the database (and the table) as the server lists it. An
+  error status means nothing was sent; once a statement has been, the answer is 200 with each
+  one's outcome, and a note where the name couldn't be read back.
+
 ## Mounting it
 
 `authorize(request)` is required: return who is asking, or `null`. Use your app's own sign-in.
@@ -643,7 +834,10 @@ A driver that opens one database at a time offers the server's others with `data
 lists them, and `withDatabase(name)`, which returns a driver for one; the PostgreSQL driver has
 both. Backups need `session(mode)`, one transaction on a connection of its own, which the
 PostgreSQL and PGlite drivers have; `pgUrl` is where pg_dump connects, a server's only. Imports
-need `importer()`, a connection of its own for one file, which the MySQL driver has.
+need `importer()`, a connection of its own for one file, which the MySQL driver has; New runs its
+statements on one too. Where a
+server's databases are the connection's schemas, `schemas()` lists them all, empty ones too, which
+the tables alone can't; the MySQL driver has it, and `/api/tables` answers it as `schemas`.
 
 A driver is imported where the app runs, so from the app's own dependencies. A package that
 brings `pg` and `pg-cursor` as its own dependencies and is bundled into an app, as the CMS plugin

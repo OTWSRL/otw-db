@@ -18,6 +18,7 @@ import type {
 } from './types.ts'
 import { ROUTES } from './routes.ts'
 import type * as BackupApi from './backup/api.ts'
+import type * as CreateApi from './create/api.ts'
 import type * as ImportApi from './import/api.ts'
 import { renderAsset, renderIndex, type UiAssets } from './ui.ts'
 
@@ -212,6 +213,17 @@ export function createDbAdmin(options: DbAdminOptions): DbAdmin {
     owner,
   })
 
+  // Loaded on the first request about a create, and never by a host whose viewers make nothing.
+  let createApi: Promise<typeof CreateApi> | undefined
+  const creates = () => (createApi ??= import('./create/api.ts'))
+  /** What a create endpoint needs to know. A create names what it makes, so no database is reached. */
+  const createContext = async (viewer: Viewer, connection: unknown) => ({
+    ...(await reach(viewer, connection)),
+    viewer,
+    record,
+    timeoutMs: limits.timeoutMs,
+  })
+
   function driver(connection: ConnectionConfig): Driver {
     let found = drivers.get(connection.name)
     if (!found) {
@@ -287,6 +299,25 @@ export function createDbAdmin(options: DbAdminOptions): DbAdmin {
     return { connection, access, db: driverAt(connection, named), database: named }
   }
 
+  /**
+   * The schemas a driver lists (MySQL's databases, empty ones too), for the sidebar. A connection
+   * pinned to its own database lists that one only, where the login sees it, as an import offers
+   * it only: no other empty database is added. The tables are not narrowed: those of the other
+   * databases the login reads show as they always have, as the SQL editor reads them too.
+   *
+   * The own name is matched ignoring case where the exact one isn't listed: with
+   * `lower_case_table_names` set, `DATABASE()` answers in lower case while the server lists the
+   * name as it was made. It is answered as listed.
+   */
+  async function schemasShown(connection: ConnectionConfig, db: Driver): Promise<string[]> {
+    if (connection.databases !== 'one') return db.schemas!()
+    const [listed, { database: own }] = await Promise.all([db.schemas!(), db.info()])
+    if (!own) return []
+    const named =
+      listed.find((s) => s === own) ?? listed.find((s) => s.toLowerCase() === own.toLowerCase())
+    return named === undefined ? [] : [named]
+  }
+
   /** Whether the connection may open its server's other databases, and its driver can. */
   function opensOthers(connection: ConnectionConfig): boolean {
     if (connection.databases === 'one') return false
@@ -325,6 +356,7 @@ export function createDbAdmin(options: DbAdminOptions): DbAdmin {
               databases: opensOthers(connection),
               backup: typeof opened.session === 'function',
               import: typeof opened.importer === 'function',
+              create: typeof opened.importer === 'function',
             }
           } catch (error) {
             if (!(error instanceof DbAdminError)) throw error
@@ -354,8 +386,14 @@ export function createDbAdmin(options: DbAdminOptions): DbAdmin {
       path: '/api/tables',
       async run(request, viewer) {
         const params = new URL(request.url).searchParams
-        const { db } = await reach(viewer, params.get('connection'), params.get('database'))
-        return { tables: await db.tables() }
+        const { connection, db } = await reach(
+          viewer,
+          params.get('connection'),
+          params.get('database'),
+        )
+        if (typeof db.schemas !== 'function') return { tables: await db.tables() }
+        const [tables, schemas] = await Promise.all([db.tables(), schemasShown(connection, db)])
+        return { tables, schemas }
       },
     },
     {
@@ -704,6 +742,24 @@ export function createDbAdmin(options: DbAdminOptions): DbAdmin {
         const params = new URL(request.url).searchParams
         const context = await importContext(viewer, params.get('connection'))
         return (await imports()).run(context, request)
+      },
+    },
+    {
+      method: 'GET',
+      path: '/api/create-options',
+      async run(request, viewer) {
+        const params = new URL(request.url).searchParams
+        const context = await createContext(viewer, params.get('connection'))
+        return (await creates()).options(context, params.get('lists') === '1')
+      },
+    },
+    {
+      method: 'POST',
+      path: '/api/create',
+      async run(request, viewer) {
+        const body = await json(request)
+        // Not with the request's signal: a run that started finishes, and is logged, either way.
+        return (await creates()).create(await createContext(viewer, body.connection), body)
       },
     },
     {

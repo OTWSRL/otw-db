@@ -24,7 +24,12 @@ const SCAN = `SELECT COUNT(*) FROM information_schema.COLUMNS a, information_sch
 /** A million rows, in well under a second: the next statement after a kill, run whole. */
 const MILLION = 'SELECT COUNT(*) FROM numbers a, numbers b'
 const INTERRUPTED = { error: { errno: 1317, code: '70100' } }
-const BUSY = { status: 409, code: 'conflict', message: 'The import’s connection is busy.' }
+const BUSY = {
+  status: 409,
+  code: 'conflict',
+  message: 'The import’s connection is busy.',
+  unsent: true,
+}
 /** ASCII's characters that are not letters, digits or space: those a character set may read otherwise. */
 const PUNCTUATION = Array.from({ length: 94 }, (_, i) => String.fromCharCode(33 + i)).filter(
   (c) => !/[\dA-Za-z]/.test(c),
@@ -53,6 +58,20 @@ function ran(result: ImportResult): ImportRan {
   if (result.error) throw new Error(`refused: ${result.error.errno} ${result.error.message}`)
   if (result.lost) throw new Error(`lost: ${result.lost.message}`)
   return result
+}
+
+/**
+ * What a call after the connection went rejects with: an error of its own that says nothing of
+ * the call was sent, with the one `onLost` listeners were told as its cause, and its words.
+ */
+async function unsentAfter(call: Promise<unknown>, lost: unknown): Promise<void> {
+  const error = await call.then(
+    () => expect.unreachable('it answered'),
+    (e: unknown) => e,
+  )
+  expect(error).toBeInstanceOf(ConnectionError)
+  expect(error).toMatchObject({ unsent: true, message: (lost as Error).message })
+  expect((error as Error).cause).toBe(lost)
 }
 
 /** The statement ran and was its connection's last: its result, or the test fails with what came instead. */
@@ -1633,7 +1652,9 @@ describe.each([
         expect(waits.filter((ms) => ms === 120_000)).toHaveLength(1)
         expect(waits.filter((ms) => ms === 10_000)).toHaveLength(1)
         expect(lost.mock.calls).toEqual([[abandoned]])
-        await expect(importer.run('DO 0', LIMIT)).rejects.toBe(abandoned)
+        // It was sent, and got no answer: in doubt, not unsent.
+        expect(abandoned).not.toHaveProperty('unsent')
+        await unsentAfter(importer.run('DO 0', LIMIT), abandoned)
         expect(await importer.end()).toEqual({ transaction: 'abandoned', inDoubt: true })
       } finally {
         await root.query(`KILL ${importer.target.thread}`).catch(() => {})
@@ -1665,7 +1686,7 @@ describe.each([
         })
         expect(await value('SELECT GROUP_CONCAT(n) FROM kept')).toBe('6')
         expect(lost.mock.calls).toEqual([[unanswered.lost]])
-        await expect(importer.run('DO 0', LIMIT)).rejects.toBe(unanswered.lost)
+        await unsentAfter(importer.run('DO 0', LIMIT), unanswered.lost)
         await gone(importer.target.thread)
         // The statement itself had answered: none is in doubt.
         expect(await importer.end()).toEqual({ transaction: 'abandoned', inDoubt: false })
@@ -1700,7 +1721,7 @@ describe.each([
         await root.query('DELETE FROM kept')
         await expect(
           importer.run('INSERT INTO kept VALUES (1)', { timeoutMs }),
-        ).rejects.toMatchObject({ status: 400, code: 'bad-request' })
+        ).rejects.toMatchObject({ status: 400, code: 'bad-request', unsent: true })
         expect(await value('SELECT COUNT(*) FROM kept')).toBe(0)
         expect(ran(await importer.run('DO 0', LIMIT)).rows).toBe(0)
       },
@@ -1736,7 +1757,7 @@ describe.each([
       // As the server has it: the statement ran.
       expect(await value('SELECT GROUP_CONCAT(n ORDER BY n) FROM kept')).toBe('4,5')
       expect(lost.mock.calls).toEqual([[result.lost]])
-      await expect(importer.run('INSERT INTO kept VALUES (6)', LIMIT)).rejects.toBe(result.lost)
+      await unsentAfter(importer.run('INSERT INTO kept VALUES (6)', LIMIT), result.lost)
       await gone(importer.target.thread)
       expect(await importer.end()).toEqual({ transaction: 'abandoned', inDoubt: false })
       expect(await value('SELECT COUNT(*) FROM kept')).toBe(2)
@@ -1813,7 +1834,7 @@ describe.each([
       silent = true
       const failed = await importer.state().catch((e: unknown) => e)
       expect(failed).toBeInstanceOf(ConnectionError)
-      await expect(importer.use(OTHER)).rejects.toBe(failed)
+      await unsentAfter(importer.use(OTHER), failed)
       expect(await importer.end()).toEqual({ transaction: 'abandoned', inDoubt: false })
     })
   })
@@ -1895,9 +1916,9 @@ describe.each([
         const late = vi.fn()
         importer.onLost(late)
         expect(late.mock.calls).toEqual([[error]])
-        await expect(importer.run('DO 0', LIMIT)).rejects.toBe(error)
-        await expect(importer.state()).rejects.toBe(error)
-        await expect(importer.use(DATABASE)).rejects.toBe(error)
+        await unsentAfter(importer.run('DO 0', LIMIT), error)
+        await unsentAfter(importer.state(), error)
+        await unsentAfter(importer.use(DATABASE), error)
         await importer.stop()
         // No rollback was asked of the server, so none is claimed: what it had open went with
         // the connection, as the server does it. No statement was cut short.
@@ -2000,7 +2021,7 @@ describe.each([
         })
         expect(await value('SELECT GROUP_CONCAT(n) FROM kept')).toBe('53')
         expect(lost.mock.calls).toEqual([[result.lost]])
-        await expect(importer.run('DO 0', LIMIT)).rejects.toBe(result.lost)
+        await unsentAfter(importer.run('DO 0', LIMIT), result.lost)
         expect(await importer.end()).toEqual({ transaction: 'abandoned', inDoubt: false })
       })
 
@@ -2023,7 +2044,7 @@ describe.each([
           rows: 0,
           lost: expect.any(ConnectionError),
         })
-        await expect(importer.run('DO 0', LIMIT)).rejects.toBe(result.lost)
+        await unsentAfter(importer.run('DO 0', LIMIT), result.lost)
       })
     })
 
@@ -2100,7 +2121,12 @@ describe.each([
       ran(await importer.run('INSERT INTO kept VALUES (2)', LIMIT))
       const ending = importer.end()
       // No further statement, from the moment it is asked.
-      const ENDED = { status: 409, code: 'conflict', message: 'The import has ended.' }
+      const ENDED = {
+        status: 409,
+        code: 'conflict',
+        message: 'The import has ended.',
+        unsent: true,
+      }
       await expect(importer.run('INSERT INTO kept VALUES (3)', LIMIT)).rejects.toMatchObject(ENDED)
       expect(await ending).toEqual({ transaction: 'rolled-back', inDoubt: false })
       // Rolled back by a statement of its own, answered before the end is: not left to the

@@ -1,8 +1,10 @@
+import type { CreateMay } from '../create/protocol.ts'
+
 /*
  * What a MySQL or MariaDB login may do in a database, read from the lines of its SHOW GRANTS.
- * For the import dialog's check, which is a help and not a guard: the server decides at each
- * statement. Nothing of a line is passed on but the privileges' names: MariaDB writes the
- * login's password hash into the same line.
+ * For the import dialog's check and the New dialog, which are a help and not a guard: the server
+ * decides at each statement. Nothing of a line is passed on but the privileges' names: MariaDB
+ * writes the login's password hash into the same line.
  */
 
 /** A line of SHOW GRANTS that is about everything (`*.*`) or about databases by name. */
@@ -26,6 +28,21 @@ const QUOTES: ReadonlySet<string> = new Set(['`', '"'])
  * database; null for any other line: a table's, a column's, a routine's, a role's, a proxy's.
  */
 export function parseGrant(line: string): Grant | null {
+  const read = readLine(line)
+  return read && { revoke: read.revoke, privileges: read.privileges, database: read.database }
+}
+
+/** A line of SHOW GRANTS, and whom it is about. */
+interface Line extends Grant {
+  /** The user and host, or the role, after its TO or FROM; '' where they can't be read. */
+  grantee: string
+  /** Its grantee has no host: a role, as MariaDB lists one. */
+  role: boolean
+  /** It ends WITH GRANT OPTION: what it grants may be passed on. */
+  grantOption: boolean
+}
+
+function readLine(line: string): Line | null {
   const revoke = line.startsWith('REVOKE ')
   if (!revoke && !line.startsWith('GRANT ')) return null
   const from = revoke ? 'REVOKE '.length : 'GRANT '.length
@@ -39,10 +56,75 @@ export function parseGrant(line: string): Grant | null {
     .map((name) => name.trim())
   if (!privileges.every((name) => PRIVILEGE.test(name))) return null
   const object = line.slice(on + ' ON '.length)
-  if (object.startsWith('*.* ')) return { revoke, privileges, database: null }
+  if (object.startsWith('*.* ')) {
+    return { revoke, privileges, database: null, ...granteeIn(object.slice('*.* '.length)) }
+  }
   const named = quotedName(object)
   if (!named || !object.startsWith('.* ', named.end)) return null
-  return { revoke, privileges, database: named.name }
+  const grantee = granteeIn(object.slice(named.end + '.* '.length))
+  return { revoke, privileges, database: named.name, ...grantee }
+}
+
+/**
+ * Whom the rest of a line, `TO \`ana\`@\`%\`…` or `TO \`role\``, is about, as one string, and
+ * whether it goes on WITH GRANT OPTION.
+ */
+function granteeIn(text: string): Pick<Line, 'grantee' | 'role' | 'grantOption'> {
+  const to = /^(?:TO|FROM) /.exec(text)?.[0]
+  if (!to) return { grantee: '', role: false, grantOption: false }
+  const user = quotedName(text.slice(to.length))
+  if (!user) return { grantee: '', role: false, grantOption: false }
+  let after = text.slice(to.length + user.end)
+  const host = after.startsWith('@') ? quotedName(after.slice(1)) : null
+  if (host) after = after.slice(1 + host.end)
+  return {
+    grantee: JSON.stringify([user.name, host?.name ?? null]),
+    role: host === null,
+    grantOption: withGrantOption(wordsOf(after)),
+  }
+}
+
+/** Whether the words have WITH GRANT OPTION among them, as three of their own. */
+function withGrantOption(words: readonly string[]): boolean {
+  return words.some(
+    (word, i) => word === 'WITH' && words[i + 1] === 'GRANT' && words[i + 2] === 'OPTION',
+  )
+}
+
+/**
+ * The words of what follows a line's grantee, its quoted strings and names left out: MariaDB
+ * writes the password's hash, REQUIRE with a certificate's subject, and limits around WITH
+ * GRANT OPTION, and a subject may hold those words.
+ */
+function wordsOf(text: string): string[] {
+  const words: string[] = []
+  let word = ''
+  for (let i = 0; i < text.length; i++) {
+    const char = text[i]!
+    if (char === "'" || char === '"' || char === '`') {
+      if (word) words.push(word)
+      word = ''
+      i = quoteEnd(text, i)
+    } else if (/\s/.test(char)) {
+      if (word) words.push(word)
+      word = ''
+    } else word += char
+  }
+  if (word) words.push(word)
+  return words
+}
+
+/** Where the quoted string or name that starts at `at` ends: its closing quote, or the end. */
+function quoteEnd(text: string, at: number): number {
+  const quote = text[at]
+  for (let i = at + 1; i < text.length; i++) {
+    if (quote !== '`' && text[i] === '\\') i += 1
+    else if (text[i] === quote) {
+      if (text[i + 1] !== quote) return i
+      i += 1
+    }
+  }
+  return text.length
 }
 
 /** The quoted name `text` starts with, and where it ends; null when it starts with none. */
@@ -67,7 +149,15 @@ function quotedName(text: string): { name: string; end: number } | null {
  * run of them, and a backslash makes the next character itself. Names are compared as written.
  */
 export function grantCovers(pattern: string, database: string): boolean {
-  const parts: { any?: 'one' | 'run'; char?: string }[] = []
+  return fitsParts(partsOf(pattern), database)
+}
+
+/** One character of a grant's pattern: `_` any one, `%` any run, or the character itself. */
+type Part = { any?: 'one' | 'run'; char?: string }
+
+/** A grant's pattern, read once: `\\` makes the next character itself. */
+function partsOf(pattern: string): Part[] {
+  const parts: Part[] = []
   for (let i = 0; i < pattern.length; i++) {
     const char = pattern[i]!
     if (char === '\\' && i + 1 < pattern.length) parts.push({ char: pattern[++i]! })
@@ -75,6 +165,11 @@ export function grantCovers(pattern: string, database: string): boolean {
     else if (char === '%') parts.push({ any: 'run' })
     else parts.push({ char })
   }
+  return parts
+}
+
+/** Whether a database's name fits a pattern read by `partsOf`. */
+function fitsParts(parts: readonly Part[], database: string): boolean {
   let p = 0
   let d = 0
   /** Where to go back to when the match fails after a `%`: it then takes one character more. */
@@ -114,4 +209,292 @@ export function privilegesIn(grants: readonly string[], database: string): strin
   }
   may.delete('USAGE')
   return [...may].filter((privilege) => !taken.has(privilege)).sort()
+}
+
+/** How the server reads the databases' names in its grants. */
+export interface GrantReading {
+  /**
+   * MySQL's partial_revokes is on: a name in a grant is a database's name, with `_`, `%` and `\`
+   * as they are, and no pattern.
+   */
+  literal: boolean
+  /** lower_case_table_names isn't 0: the server compares names ignoring case. */
+  ignoreCase: boolean
+  /**
+   * MySQL has a role active for the login. It then reads the privileges of the login and its
+   * roles together, as SHOW GRANTS lists them under the login's name: a line whose name is the
+   * database's own, else every pattern the name fits.
+   */
+  activeRoles: boolean
+}
+
+/** What the server says of itself that decides how it reads the names in its grants. */
+export interface GrantSettings {
+  partialRevokes: boolean
+  /** 0: names as made, compared as written; 1: kept in small letters; 2: compared ignoring case. */
+  lowerCaseTableNames: number
+  /** MySQL has a role active for the login (CURRENT_ROLE() isn't NONE). */
+  activeRoles: boolean
+}
+
+/** How the server reads the names in its grants, from what it says of itself. */
+export function readingOf(settings: GrantSettings): GrantReading {
+  return {
+    literal: settings.partialRevokes,
+    ignoreCase: settings.lowerCaseTableNames !== 0,
+    activeRoles: settings.activeRoles,
+  }
+}
+
+/** What a login has in one database: what is granted, and what a partial revoke took back there. */
+export interface Privileges {
+  granted: ReadonlySet<string>
+  revoked: ReadonlySet<string>
+}
+
+const ALL = 'ALL PRIVILEGES'
+/** Passing privileges on: held WITH GRANT OPTION, and never as a part of ALL PRIVILEGES. */
+const GRANT_OPTION = 'GRANT OPTION'
+
+/** Whether `privilege` is granted, by its name or as ALL PRIVILEGES, and not taken back. */
+export function allows({ granted, revoked }: Privileges, privilege: string): boolean {
+  const has = (set: ReadonlySet<string>) => set.has(privilege) || set.has(ALL)
+  return has(granted) && !has(revoked)
+}
+
+/** Whether the login may pass `privilege` on: it holds it, and the grant option, there. */
+export function passesOn(privileges: Privileges, privilege: string): boolean {
+  return (
+    privileges.granted.has(GRANT_OPTION) &&
+    !privileges.revoked.has(GRANT_OPTION) &&
+    allows(privileges, privilege)
+  )
+}
+
+/**
+ * What the login may do in `database`, as the server decides it: its privileges on everything,
+ * and, of the lines about databases that fit the name, one for each grantee, the most specific
+ * (see `specificity`), all grantees' together; less what a REVOKE for it takes back. Both servers
+ * keep one row a grantee for a database and take the first that fits; MariaDB then adds the
+ * active role's to the user's, and lists the role's lines under the role's name. MySQL with a
+ * role active reads otherwise: see `activeRoles`.
+ */
+export function privilegesFor(
+  grants: readonly string[],
+  database: string,
+  reading: GrantReading,
+): Privileges {
+  return grantsReader(grants, reading)(database)
+}
+
+/**
+ * `privilegesFor` for one database after another, the grants read once: the lines that name one
+ * database are found by that name, and only the patterns are tried on each. A login granted on
+ * each of thousands of databases is read in that many steps, not that many squared.
+ */
+export function grantsReader(
+  grants: readonly string[],
+  reading: GrantReading,
+): (database: string) => Privileges {
+  const fold = (name: string) => (reading.ignoreCase ? name.toLowerCase() : name)
+  const lines = grants.flatMap((line) => readLine(line) ?? [])
+  const global = lines.filter((grant) => !grant.revoke && grant.database === null)
+  /** The lines that name one database, by that name; the others, with their patterns read. */
+  const named = new Map<string, number[]>()
+  const patterns: { at: number; parts: Part[] }[] = []
+  lines.forEach(({ database }, at) => {
+    if (database === null) return
+    const name = reading.literal ? database : onlyName(database)
+    if (name === null) patterns.push({ at, parts: partsOf(fold(database)) })
+    else named.set(fold(name), [...(named.get(fold(name)) ?? []), at])
+  })
+  return (database) => {
+    const asked = fold(database)
+    const fitting = [
+      ...(named.get(asked) ?? []),
+      ...patterns.filter(({ parts }) => fitsParts(parts, asked)).map(({ at }) => at),
+    ]
+      // In the order they are listed: of two as specific, the first is taken.
+      .sort((a, b) => a - b)
+      .map((at) => lines[at]!)
+    const granted = fitting.filter((grant) => !grant.revoke)
+    const chosen = [
+      ...global,
+      ...(reading.activeRoles ? namedElsePatterns(granted) : mostSpecific(granted, reading)),
+    ]
+    const may = new Set(chosen.flatMap((grant) => grant.privileges))
+    may.delete('USAGE')
+    if (chosen.some((grant) => grant.grantOption)) may.add(GRANT_OPTION)
+    const taken = fitting.filter((grant) => grant.revoke)
+    return { granted: may, revoked: new Set(taken.flatMap((grant) => grant.privileges)) }
+  }
+}
+
+/**
+ * The most the login may do in a database the server doesn't list, whatever its name: its
+ * privileges on everything, and those of every line that may fit such a name (a pattern, or a
+ * name none of `listed` has), all together, with nothing taken back. What one such database
+ * gets by its name is never more, so what this can't pass on, no GRANT on a new database can.
+ */
+export function unlistedPrivileges(
+  grants: readonly string[],
+  listed: readonly string[],
+  reading: GrantReading,
+): Privileges {
+  const fold = (name: string) => (reading.ignoreCase ? name.toLowerCase() : name)
+  const there = new Set(listed.map(fold))
+  const fitting = grants
+    .flatMap((line) => readLine(line) ?? [])
+    .filter(({ revoke, database }) => {
+      if (revoke) return false
+      if (database === null) return true
+      const name = reading.literal ? database : onlyName(database)
+      return name === null || !there.has(fold(name))
+    })
+  const may = new Set(fitting.flatMap((grant) => grant.privileges))
+  may.delete('USAGE')
+  if (fitting.some((grant) => grant.grantOption)) may.add(GRANT_OPTION)
+  return { granted: may, revoked: new Set() }
+}
+
+/** The one name a grant's pattern fits, where it has no wildcard: `shop\\_eu` is `shop_eu`. */
+function onlyName(pattern: string): string | null {
+  const parts = partsOf(pattern)
+  return parts.every((part) => part.char !== undefined)
+    ? parts.map((part) => part.char).join('')
+    : null
+}
+
+/**
+ * Each grantee's most specific line of `fitting`; of two as specific, the one listed first. The
+ * roles are one grantee: MariaDB merges a role granted inside the active role into it before it
+ * takes the most specific line.
+ */
+function mostSpecific(fitting: readonly Line[], reading: GrantReading): Line[] {
+  const chosen = new Map<string, Line>()
+  for (const line of fitting) {
+    const grantee = line.role ? ROLES : line.grantee
+    const held = chosen.get(grantee)
+    if (!held || specificity(line.database!, reading) > specificity(held.database!, reading)) {
+      chosen.set(grantee, line)
+    }
+  }
+  return [...chosen.values()]
+}
+
+/** Where every role's lines are taken together: no user's grantee is this. */
+const ROLES = 'roles'
+
+/**
+ * MySQL with a role active: the lines whose name is the database's own, with no wildcard and no
+ * backslash in it, where there are any; else every line of `fitting`.
+ */
+function namedElsePatterns(fitting: readonly Line[]): Line[] {
+  const named = fitting.filter((line) => !/[_%\\]/.test(line.database!))
+  return named.length ? named : [...fitting]
+}
+
+/** What a name with no wildcard counts as: above every pattern, as the server's sort has it. */
+const NAMED = 128
+/** The most a pattern counts as, however long it is before its first wildcard. */
+const LONGEST = 127
+/** What a lone `%` counts as: below every other pattern. */
+const ANY = 1
+const UTF8 = new TextEncoder()
+
+/**
+ * How specific a grant's name is, as both servers sort a grantee's lines (`get_sort`): a name
+ * with no wildcard first; then patterns by how many bytes come before their first wildcard, a
+ * backslash counted, and 2, the longest first; a lone `%` last, at 1. So `%\_xy` and `_b` (2)
+ * come before `%`.
+ */
+function specificity(name: string, reading: GrantReading): number {
+  if (reading.literal) return NAMED
+  if (name === '%') return ANY
+  for (let i = 0; i < name.length; i++) {
+    if (name[i] === '\\') i += 1
+    else if (name[i] === '_' || name[i] === '%') {
+      return Math.min(UTF8.encode(name.slice(0, i)).length + 2, LONGEST)
+    }
+  }
+  return NAMED
+}
+
+/**
+ * What the login may make, from its SHOW GRANTS: a database with CREATE on everything, on a
+ * pattern of names, or on a name exactly that none of `listed` (the databases the server lists)
+ * is yet, which it may create by that name; a user with CREATE USER, or INSERT on everything,
+ * which writes the server's grant tables; a table with CREATE anywhere.
+ */
+export function createMay(
+  grants: readonly string[],
+  reading: GrantReading,
+  listed: readonly string[] = [],
+): CreateMay {
+  const lines = grants.flatMap((line) => parseGrant(line) ?? [])
+  const global = globalOf(lines)
+  const names = creatableNames(grants, reading)
+  return {
+    database: names === null || unlistedOf(names, listed, reading).length > 0,
+    user: allows(global, 'CREATE USER') || allows(global, 'INSERT'),
+    table: allows(global, 'CREATE') || createsIn(lines).length > 0,
+  }
+}
+
+/**
+ * The databases' names the login may create by its grants, where its CREATE is on names exactly
+ * and on no pattern or everything: each such name, as the server reads it (`shop\_eu` is
+ * `shop_eu`, unless partial_revokes is on), once. The server lets a login create a database it
+ * holds CREATE on. Null where it may create others: CREATE on everything, or on a pattern.
+ */
+export function creatableNames(grants: readonly string[], reading: GrantReading): string[] | null {
+  const lines = grants.flatMap((line) => parseGrant(line) ?? [])
+  if (allows(globalOf(lines), 'CREATE')) return null
+  const names: string[] = []
+  for (const { database } of createsIn(lines)) {
+    const name = reading.literal ? database! : onlyName(database!)
+    if (name === null) return null
+    // The server's own: the tool makes none of those, whatever the grants.
+    if (SERVER_OWN.has(name.toLowerCase()) || names.includes(name)) continue
+    names.push(name)
+  }
+  return names
+}
+
+const SERVER_OWN: ReadonlySet<string> = new Set([
+  'mysql',
+  'sys',
+  'information_schema',
+  'performance_schema',
+])
+
+/** Of `names`, those none of `listed` is, as the server compares names. */
+export function unlistedOf(
+  names: readonly string[],
+  listed: readonly string[],
+  reading: GrantReading,
+): string[] {
+  const fold = (name: string) => (reading.ignoreCase ? name.toLowerCase() : name)
+  const there = new Set(listed.map(fold))
+  return names.filter((name) => !there.has(fold(name)))
+}
+
+/** What the login holds on everything. */
+function globalOf(lines: readonly Grant[]): Privileges {
+  return {
+    granted: new Set(
+      lines.filter((g) => !g.revoke && g.database === null).flatMap((g) => g.privileges),
+    ),
+    revoked: new Set(),
+  }
+}
+
+/** The lines that grant CREATE, or ALL PRIVILEGES, on databases by name or pattern. */
+function createsIn(lines: readonly Grant[]): Grant[] {
+  return lines.filter(
+    (g) =>
+      !g.revoke &&
+      g.database !== null &&
+      (g.privileges.includes('CREATE') || g.privileges.includes(ALL)),
+  )
 }

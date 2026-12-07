@@ -43,6 +43,7 @@ import {
   type Over as OverProps,
 } from '../import/summary.ts'
 import { ConfirmDialog } from '../ui/Dialog.tsx'
+import { useHistoryHeld, useLeavingWarning } from './DialogOnDemand.tsx'
 
 export interface ImportDialogProps {
   api: Api
@@ -296,31 +297,11 @@ export function ImportDialog({
     return () => clearInterval(timer)
   }, [ticking])
 
-  useEffect(() => {
-    if (!busy) return
-    const warn = (event: BeforeUnloadEvent) => {
-      event.preventDefault()
-      // What browsers showed before they asked in their own words; some still need it set.
-      event.returnValue = ''
-    }
-    window.addEventListener('beforeunload', warn)
-    return () => window.removeEventListener('beforeunload', warn)
-  }, [busy])
-
-  useEffect(() => {
-    // Back in the browser's history takes the workspace away, dialog and all, and the import
-    // ends with it, with nothing left to say how far it got. Where the browser lets a page hold
-    // such a step (the Navigation API, and a step within the page), it is held, and said.
-    const navigation = (window as { navigation?: Navigation }).navigation
-    if (!importOpen || !navigation) return
-    const hold = (event: NavigateEvent) => {
-      if (event.navigationType !== 'traverse' || !event.cancelable) return
-      event.preventDefault()
-      setHeld(true)
-    }
-    navigation.addEventListener('navigate', hold)
-    return () => navigation.removeEventListener('navigate', hold)
-  }, [importOpen])
+  useLeavingWarning(busy)
+  // Back in the browser's history takes the workspace away, dialog and all, and the import ends
+  // with it, with nothing left to say how far it got. Where the browser lets a page hold such a
+  // step, it is held, and said.
+  useHistoryHeld(importOpen, () => setHeld(true))
 
   const close = () => {
     if (!busy) onClose()

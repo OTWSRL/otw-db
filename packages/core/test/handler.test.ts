@@ -165,6 +165,7 @@ describe('createDbAdmin', () => {
           databases: false,
           backup: false,
           import: false,
+          create: false,
         },
       },
       expect.objectContaining({ name: 'reports', access: 'read', tag: null }),
@@ -667,6 +668,44 @@ describe('createDbAdmin', () => {
       const { admin } = setup({ ui: false })
       expect((await admin.fetch(page('/db/'))).status).toBe(404)
     })
+  })
+
+  it('lists the server’s databases beside its tables where the driver has them; a pinned connection its own only', async () => {
+    const mysqlLike = (database = 'shop', listed = ['blog', 'empty', 'shop']) =>
+      fakeDriver({
+        kind: 'mysql',
+        schemas: async () => listed,
+        info: async () => ({ product: 'MySQL', version: '8.4.0', database, user: 'ana' }),
+        tables: async () => [
+          { schema: 'blog', name: 'posts', kind: 'table', estimatedRows: 3, bytes: 8192 },
+        ],
+      })
+    const tablesOf = async (connection: typeof MAIN, driver: ReturnType<typeof fakeDriver>) =>
+      (
+        await json(
+          await setup({ connections: [connection] }, driver).admin.fetch(
+            call('/db/api/tables?connection=main'),
+          ),
+        )
+      ).body
+    expect((await tablesOf(MAIN, mysqlLike())).schemas).toEqual(['blog', 'empty', 'shop'])
+    const pinned = { ...MAIN, databases: 'one' as const }
+    expect((await tablesOf(pinned, mysqlLike())).schemas).toEqual(['shop'])
+    // A URL naming no database, or one the login doesn't see: nothing of the server's.
+    expect((await tablesOf(pinned, mysqlLike(''))).schemas).toEqual([])
+    expect((await tablesOf(pinned, mysqlLike('elsewhere'))).schemas).toEqual([])
+    // lower_case_table_names: DATABASE() in lower case, the name listed as it was made.
+    expect((await tablesOf(pinned, mysqlLike('myshop', ['blog', 'MyShop']))).schemas).toEqual([
+      'MyShop',
+    ])
+    expect((await tablesOf(pinned, mysqlLike('myshop', ['MyShop', 'myshop']))).schemas).toEqual([
+      'myshop',
+    ])
+    // The pin adds no other empty database; the tables of others the login reads show as before.
+    expect(
+      (await tablesOf(pinned, mysqlLike())).tables.map((t: { schema: string }) => t.schema),
+    ).toEqual(['blog'])
+    expect(await tablesOf(MAIN, fakeDriver())).not.toHaveProperty('schemas')
   })
 
   it('reads tables, a table and a page of rows', async () => {

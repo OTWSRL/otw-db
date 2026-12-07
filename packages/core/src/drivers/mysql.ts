@@ -294,6 +294,14 @@ class MySqlDriver implements Driver {
     return rows.map(summary)
   }
 
+  async schemas(): Promise<string[]> {
+    const rows = await this.#catalog(
+      `SELECT SCHEMA_NAME FROM information_schema.SCHEMATA WHERE SCHEMA_NAME NOT IN ${SYSTEM_SCHEMAS}`,
+    )
+    // Sorted here: the catalog's collation ignores case and puts `_` after the letters.
+    return rows.flatMap(([name]) => (name == null ? [] : [name])).sort()
+  }
+
   async table(schema: string, name: string): Promise<TableDetail | null> {
     const at = `TABLE_SCHEMA = ${hexLiteral(schema)} AND TABLE_NAME = ${hexLiteral(name)}`
     const [table] = await this.#catalog(

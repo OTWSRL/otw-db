@@ -1,3 +1,5 @@
+import type { CreateMake, CreateState } from './create/protocol.ts'
+
 /** The databases a connection can be, chosen by its URL's scheme. */
 export type DriverKind = 'postgres' | 'mysql' | 'sqlite'
 
@@ -57,6 +59,12 @@ export interface Capabilities {
    * The API sets it: a driver offers them with `importer()`.
    */
   import?: boolean
+  /**
+   * Databases made from a form, the server writing every statement: MySQL and MariaDB. The API
+   * sets it, with no query: a driver offers it with `importer()`, which runs the statements. What
+   * the login may make, the New dialog asks the server when it opens.
+   */
+  create?: boolean
 }
 
 /** What a schema-tree entry is: SQLite and MySQL have tables and views, PostgreSQL the rest too. */
@@ -308,6 +316,12 @@ export interface Driver {
    */
   databases?(): Promise<DatabaseList>
   /**
+   * Every schema its login sees, empty ones too, without the server's own, in order: where the
+   * server's databases are the connection's schemas (MySQL), and one with no table yet is still
+   * one to show and fill. The tables alone list only schemas that have one.
+   */
+  schemas?(): Promise<string[]>
+  /**
    * A driver for another of the server's databases, with the same login and settings. It connects
    * on first use; whoever asked for it closes it.
    */
@@ -361,9 +375,10 @@ export interface Session {
  *
  * A kill names the connection, not a statement: it stops whatever runs there when it arrives. So
  * while one is on its way, from `stop()` or from a statement's own time limit, nothing else is
- * sent on the connection: `use()`, `run()` and `state()` reject, and `end()` waits for the kill
- * to be answered before its rollback. A kill the server takes after the statement has already
- * ended stops nothing later.
+ * sent on the connection: `use()`, `run()` and `state()` reject, their errors saying `unsent`,
+ * as they do once the connection has gone or the import has ended; and `end()` waits for the
+ * kill to be answered before its rollback. A kill the server takes after the statement has
+ * already ended stops nothing later.
  */
 export interface Importer {
   /** The server it reached, and its session as it opened. */
@@ -396,10 +411,13 @@ export interface Importer {
    * connection is gone by then: a statement that ran is answered for as run, with `lost` in the
    * place of the session it could no longer tell (see `ImportRanLast`). Count that statement.
    *
-   * It rejects only when the server gave the statement no answer: the connection went under it
-   * or before it (a ConnectionError, and then whether it ran is in doubt, unless `end()` says
-   * otherwise), a statement is already running on the connection, a kill is on its way, or the
-   * import has ended.
+   * It rejects only when the server gave the statement no answer. Where nothing of it was sent,
+   * the error says `unsent`, as an ImportError does, and the server changed nothing: the
+   * connection had gone before it (a ConnectionError with the error `onLost` listeners were told
+   * as its `cause`, and its words), a statement is already running on the connection, a kill is
+   * on its way, the import has ended, or `timeoutMs` isn't a time a timer can keep. Otherwise the
+   * connection went under it (a ConnectionError), and whether it ran is in doubt, unless `end()`
+   * says otherwise.
    */
   run(sql: string, options: { timeoutMs: number }): Promise<ImportResult>
   /**
@@ -510,7 +528,10 @@ export interface ImportRan extends ImportDone, ImportSession {
  */
 export interface ImportRanLast extends ImportDone {
   error?: undefined
-  /** Why the connection is gone: the error `onLost` listeners were told, and later calls reject with. */
+  /**
+   * Why the connection is gone: the error `onLost` listeners were told. Later calls reject with
+   * an error of their own that says `unsent`, with this one as its `cause`.
+   */
   lost: Error
 }
 
@@ -529,7 +550,8 @@ export interface ImportError {
   /**
    * The import refused the statement itself and never sent it, with the server's number for
    * such a refusal (1153, too long; 1235, a character set that would read it otherwise): the
-   * server changed nothing. Absent on every error the server gave.
+   * server changed nothing. Absent on every error the server gave. A call `run()` rejects
+   * without sending anything says the same on its error (see `run()`).
    */
   unsent?: true
 }
@@ -578,7 +600,16 @@ export interface AuditEvent {
   /** The database it ran on, when it wasn't the connection's own. */
   database?: string
   action:
-    'query' | 'rows' | 'count' | 'apply' | 'export' | 'cancel' | 'backup' | 'restore' | 'import'
+    | 'query'
+    | 'rows'
+    | 'count'
+    | 'apply'
+    | 'export'
+    | 'cancel'
+    | 'backup'
+    | 'restore'
+    | 'import'
+    | 'create'
   /**
    * The SQL run, or for `rows`, the table read. For `import`, a batch's statements, each ended
    * with `;` and a new line, logged before the first is sent. The other events of an import say
@@ -613,6 +644,29 @@ export interface AuditEvent {
   error?: string
   /** For `import`: which import, and which part of it. */
   import?: ImportAudit
+  /** For `create`: which part of it. */
+  create?: CreateAudit
+}
+
+/**
+ * What an audit event says of a create from the New dialog. It is logged twice: before its first
+ * statement is sent, with every statement it will send as the event's `statement`, each ended
+ * with `;` and a new line; and after, with each statement's outcome after its `;` (`-- ran`), the
+ * first refusal as the event's `error`.
+ *
+ * Each statement is logged as it was sent: its strings quoted as the run's own session reads them
+ * (with NO_BACKSLASH_ESCAPES or without), which may differ from the Review's, quoted as the SQL
+ * editor's session reads them. A new user's password is the one thing logged otherwise than it
+ * ran: its statement is logged as shown, `<password>` in the password's place, and a refusal of it
+ * in the tool's own words. What a table's run sets in its own session first (STRICT_ALL_TABLES
+ * added to its sql_mode) is no statement of the create, and isn't logged.
+ */
+export interface CreateAudit {
+  step: 'start' | 'end'
+  /** What it makes. */
+  make: CreateMake['kind']
+  /** With `end`, each statement's, in order. */
+  outcomes?: CreateState[]
 }
 
 /**

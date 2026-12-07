@@ -1,6 +1,9 @@
-/** A tab of the workspace: a table, or a SQL editor. */
+/** What a table's tab shows: its rows, or its structure. */
+export type TableView = 'data' | 'structure'
+
+/** A tab of the workspace: a table, on its rows unless `view` says, or a SQL editor. */
 export type Tab =
-  | { id: string; kind: 'table'; schema: string; table: string }
+  | { id: string; kind: 'table'; schema: string; table: string; view?: TableView }
   | { id: string; kind: 'query'; title: string; sql: string }
 
 export interface TabsState {
@@ -11,7 +14,9 @@ export interface TabsState {
 }
 
 export type TabsAction =
-  | { type: 'open-table'; schema: string; table: string }
+  /** With `view`, the tab shows that, whether it opens or was open. */
+  | { type: 'open-table'; schema: string; table: string; view?: TableView }
+  | { type: 'view'; id: string; view: TableView }
   | { type: 'new-query'; sql?: string }
   | { type: 'close'; id: string }
   | { type: 'activate'; id: string }
@@ -30,10 +35,23 @@ export function tabsReducer(state: TabsState, action: TabsAction): TabsState {
   switch (action.type) {
     case 'open-table': {
       const id = tableId(action.schema, action.table)
-      if (state.tabs.some((t) => t.id === id)) return { ...state, active: id }
-      const tab: Tab = { id, kind: 'table', schema: action.schema, table: action.table }
+      const view = action.view ? { view: action.view } : {}
+      if (state.tabs.some((t) => t.id === id)) {
+        const tabs = state.tabs.map((t) =>
+          t.id === id && t.kind === 'table' ? { ...t, ...view } : t,
+        )
+        return { ...state, tabs, active: id }
+      }
+      const tab: Tab = { id, kind: 'table', schema: action.schema, table: action.table, ...view }
       return { ...state, tabs: [...state.tabs, tab], active: id }
     }
+    case 'view':
+      return {
+        ...state,
+        tabs: state.tabs.map((t) =>
+          t.id === action.id && t.kind === 'table' ? { ...t, view: action.view } : t,
+        ),
+      }
     case 'new-query': {
       const number = state.queries + 1
       const id = `query:${number}`

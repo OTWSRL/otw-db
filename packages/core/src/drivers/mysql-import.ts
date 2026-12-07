@@ -428,15 +428,23 @@ class MySqlImporter implements Importer {
 
   /**
    * One thing at a time on the connection, a statement with all that is asked after it. While it
-   * lasts a kill may be on its way, which would land on whatever else was sent.
+   * lasts a kill may be on its way, which would land on whatever else was sent. A call refused
+   * here sent nothing, and its error says so (`unsent`): one on a connection already gone is not
+   * the one in doubt that the connection went under.
    */
   #alone<T>(work: () => Promise<T>): Promise<T> {
     if (this.#ended) {
-      return Promise.reject(new DbAdminError('The import has ended.', 409, 'conflict'))
+      return Promise.reject(unsent(new DbAdminError('The import has ended.', 409, 'conflict')))
     }
-    if (this.#gone) return Promise.reject(this.#gone)
+    if (this.#gone) {
+      const error = unsent(new ConnectionError(this.#gone.message))
+      error.cause = this.#gone
+      return Promise.reject(error)
+    }
     if (this.#running) {
-      return Promise.reject(new DbAdminError('The import’s connection is busy.', 409, 'conflict'))
+      return Promise.reject(
+        unsent(new DbAdminError('The import’s connection is busy.', 409, 'conflict')),
+      )
     }
     const running = work().finally(() => (this.#running = null))
     this.#running = running
@@ -754,9 +762,16 @@ function refused({ errno, code, message }: ImportError): QueryError {
 /** A statement's time limit as a timer can keep it: a whole number of milliseconds, 24 days at most. */
 function timeLimit(timeoutMs: number): number {
   if (!Number.isSafeInteger(timeoutMs) || timeoutMs < 1 || timeoutMs > TIMER_MOST_MS) {
-    throw new DbAdminError(`${timeoutMs} isn't a time limit in milliseconds.`, 400, 'bad-request')
+    throw unsent(
+      new DbAdminError(`${timeoutMs} isn't a time limit in milliseconds.`, 400, 'bad-request'),
+    )
   }
   return timeoutMs
+}
+
+/** An error for a call refused before anything of it was sent, said as an ImportError says it. */
+function unsent<E extends Error>(error: E): E & { unsent: true } {
+  return Object.assign(error, { unsent: true as const })
 }
 
 /** A listener of someone else's, called so that nothing it throws gets out. */

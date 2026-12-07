@@ -6,6 +6,10 @@ import type {
   Capabilities,
   Change,
   ConnectionTag,
+  CreateDone,
+  CreateOptions,
+  CreatePlan,
+  CreateRequest,
   DatabaseList,
   DriverKind,
   ExportFormat,
@@ -177,6 +181,9 @@ export function createApi(config: UiConfig, onUnauthorized: () => void, database
       on<{ info: ServerInfo }>(`/info?${q({ connection })}`).then((r) => r.info),
     tables: (connection: string) =>
       on<{ tables: TableSummary[] }>(`/tables?${q({ connection })}`).then((r) => r.tables),
+    /** The tables, and where the server lists them (MySQL) its schemas, empty ones too. */
+    catalog: (connection: string) =>
+      on<{ tables: TableSummary[]; schemas?: string[] }>(`/tables?${q({ connection })}`),
     table: (connection: string, schema: string, name: string) =>
       on<{ table: TableDetail }>(`/table?${q({ connection, schema, name })}`).then((r) => r.table),
     rows: (request: RowsQuery, signal?: AbortSignal) => on<ResultSet>('/rows', request, signal),
@@ -347,6 +354,16 @@ export function createApi(config: UiConfig, onUnauthorized: () => void, database
      */
     importEndOpen: (connection: string, signal?: AbortSignal) =>
       call<ImportEnded>('/import-end', { connection, current: true }, signal),
+    /**
+     * What the New dialog may offer, from the login's grants; with `lists`, what its forms offer
+     * to choose from too. A create names what it makes, so none of its calls take this API's
+     * database.
+     */
+    createOptions: (connection: string, lists = false) =>
+      call<CreateOptions>(`/create-options?${q({ connection, ...(lists ? { lists: '1' } : {}) })}`),
+    /** A dry run's statements and plan; or, with the plan, their run and each one's outcome. */
+    createPlan: (request: CreateRequest & { dryRun: true }) => call<CreatePlan>('/create', request),
+    createRun: (request: CreateRequest & { plan: string }) => call<CreateDone>('/create', request),
   }
   return api
 }

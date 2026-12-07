@@ -112,6 +112,26 @@ describe.each([
     await root.end()
   })
 
+  it('lists the server’s databases its login sees, empty ones too, without the server’s own', async () => {
+    const empty = `${DATABASE}_empty`
+    await root.query(`CREATE DATABASE IF NOT EXISTS ${empty}`)
+    const driver = mysqlDriver(urlOf(key))
+    try {
+      const schemas = await driver.schemas!()
+      expect(schemas).toContain(DATABASE)
+      expect(schemas).toContain(empty)
+      for (const own of ['mysql', 'information_schema', 'performance_schema', 'sys']) {
+        expect(schemas).not.toContain(own)
+      }
+      expect(schemas).toEqual([...schemas].sort())
+      // A database with no table: the tables alone have nothing to say it is there.
+      expect((await driver.tables()).some((t) => t.schema === empty)).toBe(false)
+    } finally {
+      await driver.close()
+      await root.query(`DROP DATABASE IF EXISTS ${empty}`)
+    }
+  })
+
   describe('opened from a URL that asks for several statements in one query', () => {
     const ASKED = [
       'multipleStatements=true',

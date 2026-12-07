@@ -17,6 +17,10 @@ const TOKEN = process.env.E2E_TOKEN ?? 'e2e-token'
 // a file to leave to. Its login `clerk` may read and add rows in `shop` and nothing else: an
 // import says before it runs what such a login may not run.
 const CLERK = { name: 'clerk', password: 'e2e-clerk' }
+// New's logins: `maker` may make users and no database; `builder` may make tables in `shop`
+// alone, and sees `depot`.
+const MAKER = { name: 'maker', password: 'e2e-maker' }
+const BUILDER = { name: 'builder', password: 'e2e-builder' }
 const [url, shop] = await Promise.all([
   startPostgres(readFileSync(new URL('./seed.sql', import.meta.url), 'utf8'), {
     archive: `CREATE TABLE public.letters (id integer PRIMARY KEY, sender text NOT NULL);
@@ -29,9 +33,23 @@ const [url, shop] = await Promise.all([
     INSERT INTO customers VALUES (1, 'Ada'), (2, 'Grace');`,
       depot: '',
     },
-    { [CLERK.name]: { password: CLERK.password, grants: ['SELECT, INSERT ON `shop`.*'] } },
+    {
+      [CLERK.name]: { password: CLERK.password, grants: ['SELECT, INSERT ON `shop`.*'] },
+      [MAKER.name]: {
+        password: MAKER.password,
+        grants: ['CREATE USER ON *.*', 'SELECT ON `shop`.*'],
+      },
+      [BUILDER.name]: {
+        password: BUILDER.password,
+        grants: ['CREATE, SELECT, INSERT ON `shop`.*', 'SELECT ON `depot`.*'],
+      },
+    },
   ),
 ])
+
+// The MariaDB server's root login, its URL naming no database: what New makes databases on.
+const server = new URL(shop)
+server.pathname = '/'
 
 // A SQLite file beside it, for the same app on another database.
 const notes = join(mkdtempSync(join(tmpdir(), 'otw-db-e2e-')), 'notes.db')
@@ -76,6 +94,20 @@ const connections = connectionsFromEnv({
   DB_ADMIN_SHOP_RO_URL: shop,
   DB_ADMIN_SHOP_RO_LABEL: 'Shop (read-only)',
   DB_ADMIN_SHOP_RO_TAG: 'staging',
+  // Logins with some of New's grants: users and no database; tables in `shop` alone.
+  DB_ADMIN_USERS_ONLY_URL: loginUrl(shop, MAKER.name, MAKER.password),
+  DB_ADMIN_USERS_ONLY_ACCESS: 'write',
+  DB_ADMIN_USERS_ONLY_LABEL: 'Users only',
+  DB_ADMIN_USERS_ONLY_TAG: 'development',
+  DB_ADMIN_SHOP_TABLES_URL: loginUrl(shop, BUILDER.name, BUILDER.password),
+  DB_ADMIN_SHOP_TABLES_ACCESS: 'write',
+  DB_ADMIN_SHOP_TABLES_LABEL: 'Shop (tables)',
+  DB_ADMIN_SHOP_TABLES_TAG: 'development',
+  // The server as root, its URL naming no database, tagged production: New asks there.
+  DB_ADMIN_SERVER_URL: server.href,
+  DB_ADMIN_SERVER_ACCESS: 'write',
+  DB_ADMIN_SERVER_LABEL: 'Server (root)',
+  DB_ADMIN_SERVER_TAG: 'production',
 })
 await startServer({ connections, port: PORT, token: TOKEN })
 console.log(`e2e server on http://127.0.0.1:${PORT}`)

@@ -1,7 +1,5 @@
-import { readdirSync, readFileSync } from 'node:fs'
-import { dirname, join, relative, resolve } from 'node:path'
-import { fileURLToPath } from 'node:url'
 import { describe, expect, it } from 'vitest'
+import { reached, sources } from './sources.ts'
 
 /*
  * The Import SQL dialog and all that reads, splits, checks and sends a file are one file of the
@@ -11,53 +9,10 @@ import { describe, expect, it } from 'vitest'
  * run here; the imports the source writes are read instead. The browser tests count the scripts.
  */
 
-const SRC = fileURLToPath(new URL('../src', import.meta.url))
 const DIALOG = 'workspace/ImportDialog.tsx'
-
-interface Imports {
-  /** What the file takes code from with a plain import: other files of the app, by path. */
-  files: string[]
-  /** And packages, by name. */
-  packages: string[]
-  /** The files it fetches with import(). */
-  onDemand: string[]
-}
-
-const STATIC =
-  /^(?:import|export)\s+(type\s)?[^'"]*?from\s+['"]([^'"]+)['"]|^import\s+['"]([^'"]+)['"]/gm
-const ON_DEMAND = /\bimport\(\s*['"]([^'"]+)['"]\s*\)/g
-
-const sources = new Map<string, Imports>(
-  readdirSync(SRC, { recursive: true, encoding: 'utf8' })
-    .filter((name) => /\.tsx?$/.test(name))
-    .map((name) => [name.replaceAll('\\', '/'), importsOf(name)]),
-)
-
-function importsOf(name: string): Imports {
-  const text = readFileSync(join(SRC, name), 'utf8')
-  const here = (specifier: string) =>
-    relative(SRC, resolve(dirname(join(SRC, name)), specifier)).replaceAll('\\', '/')
-  const found: Imports = { files: [], packages: [], onDemand: [] }
-  for (const [, typesOnly, from, bare] of text.matchAll(STATIC)) {
-    const specifier = (from ?? bare)!
-    if (typesOnly) continue
-    if (specifier.startsWith('.')) found.files.push(here(specifier))
-    else found.packages.push(specifier)
-  }
-  for (const [, specifier] of text.matchAll(ON_DEMAND)) found.onDemand.push(here(specifier!))
-  return found
-}
 
 /** The dialog's own code: the dialog, and what is under import/. */
 const isOwn = (name: string) => name === DIALOG || name.startsWith('import/')
-
-/** Every file whose code comes with `name`'s, itself included. */
-function reached(name: string, seen = new Set<string>()): Set<string> {
-  if (seen.has(name)) return seen
-  seen.add(name)
-  for (const file of sources.get(name)?.files ?? []) reached(file, seen)
-  return seen
-}
 
 describe('the import dialog’s code', () => {
   it('is read here from the files the app has', () => {

@@ -12,6 +12,28 @@ export type { BackupHeader, BackupSummary } from './backup/format.ts'
 export type { PgTool } from './backup/pg-tools.ts'
 export type { RestorePlan, RestoreResult } from './backup/restore.ts'
 export type {
+  CreateCollation,
+  CreateColumn,
+  CreateColumnType,
+  CreateDatabase,
+  CreateDefault,
+  CreateDone,
+  CreateGrant,
+  CreateListedDatabase,
+  CreateLists,
+  CreateMake,
+  CreateMay,
+  CreateNote,
+  CreateOptions,
+  CreateOutcome,
+  CreatePlan,
+  CreatePrivilege,
+  CreateRequest,
+  CreateState,
+  CreateTable,
+  CreateUser,
+} from './create/protocol.ts'
+export type {
   ImportAcceptedLine,
   ImportBatch,
   ImportBeatLine,

@@ -1,4 +1,4 @@
-import { expect, test, type Locator, type Page, type Request } from '@playwright/test'
+import { expect, test, type Locator, type Page, type Request, type Route } from '@playwright/test'
 
 const MOD = process.platform === 'darwin' ? 'Meta' : 'Control'
 
@@ -19,6 +19,14 @@ const cell = (page: Page, gridName: string, row: number, col: number) =>
     `[role=row][aria-rowindex="${row + 1}"] [role=gridcell][aria-colindex="${col}"]`,
   )
 
+/** Whether leaving the page now would ask first. */
+const warnsOnLeaving = (page: Page) =>
+  page.evaluate(() => {
+    const leaving = new Event('beforeunload', { cancelable: true })
+    window.dispatchEvent(leaving)
+    return leaving.defaultPrevented
+  })
+
 async function sql(page: Page, text: string) {
   await page.keyboard.press(`${MOD}+e`)
   const editor = page.locator('.tab-body:not([hidden]) .cm-content')
@@ -37,16 +45,20 @@ test('asks to sign in without the token, and lists connections with it', async (
   await expect(page.getByRole('heading', { name: 'Sign in to continue' })).toBeVisible()
   await signIn(page)
   const list = page.getByRole('list', { name: 'Connections' })
-  // In the order of their names: live, local, main, ops, shop, shop-few, shop-modes, shop-ro.
+  // In the order of their names: live, local, main, ops, server, shop, shop-few, shop-modes,
+  // shop-ro, shop-tables, users-only.
   await expect(list.getByRole('button')).toHaveText([
     /Blog \(read-only\)\s*PostgreSQL · live\s*staging/i,
     /Notes\s*SQLite · local\s*local/i,
     /Blog\s*PostgreSQL · main\s*development/i,
     /Operations\s*PostgreSQL · ops\s*production/i,
+    /Server \(root\)\s*MySQL · server\s*production/i,
     /Shop\s*MySQL · shop\s*production/i,
     /Shop \(few grants\)\s*MySQL · shop-few\s*development/i,
     /Shop \(another sql_mode\)\s*MySQL · shop-modes\s*production/i,
     /Shop \(read-only\)\s*MySQL · shop-ro\s*staging/i,
+    /Shop \(tables\)\s*MySQL · shop-tables\s*development/i,
+    /Users only\s*MySQL · users-only\s*development/i,
   ])
   await expect(list.getByRole('button', { name: 'Operations' })).toHaveAccessibleDescription(
     'PostgreSQL · ops',
@@ -465,6 +477,1483 @@ test.describe('exporting', () => {
   })
 })
 
+test('lists a MySQL server’s empty databases in the sidebar, and stays on one that is chosen', async ({
+  page,
+}) => {
+  const run = Date.now().toString(36)
+  const vacant = `vacant_${run}`
+  const marker = `marker_${run}`
+  await signIn(page)
+  await page.getByRole('button', { name: 'Shop', exact: true }).click()
+  await expect(page.getByLabel('Connection', { exact: true })).toContainText(/MariaDB 11\.4/)
+  const query = (sql: string) =>
+    page.request.post('/api/query', {
+      headers: { 'x-db-admin': '1' },
+      data: { connection: 'shop', sql },
+    })
+  const schema = page.getByLabel('Schema')
+  /** Refreshes, and waits until the list read again holds `made`, a database made just before. */
+  const refreshed = async (made: string) => {
+    expect((await query(`CREATE DATABASE ${made}`)).ok()).toBe(true)
+    await page.getByRole('button', { name: 'Refresh' }).click()
+    await expect(schema.getByRole('option', { name: made, exact: true })).toBeAttached()
+  }
+  try {
+    await refreshed(vacant)
+    await expect(schema).toHaveValue('shop')
+    await schema.selectOption(vacant)
+    await expect(page.getByRole('list', { name: 'Items' })).toContainText('No tables here.')
+    await refreshed(marker)
+    await expect(schema).toHaveValue(vacant)
+    await expect(page.getByRole('list', { name: 'Items' })).toContainText('No tables here.')
+  } finally {
+    for (const name of [vacant, marker]) {
+      expect((await query(`DROP DATABASE IF EXISTS ${name}`)).ok()).toBe(true)
+    }
+  }
+})
+
+test.describe('making a database with New', () => {
+  /** In every name made, so that a test run again finds none of its databases there. */
+  const run = Date.now().toString(36)
+  /** The databases a test made, dropped after it. */
+  let made: string[] = []
+
+  /** One statement on the server's root connection. */
+  const query = (page: Page, sql: string) =>
+    page.request.post('/api/query', {
+      headers: { 'x-db-admin': '1' },
+      data: { connection: 'server', sql },
+    })
+
+  test.afterEach(async ({ page }) => {
+    for (const name of made) {
+      expect((await query(page, `DROP DATABASE IF EXISTS \`${name}\``)).ok()).toBe(true)
+    }
+    made = []
+  })
+
+  /** Opens the connection by its label, and answers with what create-options said on opening. */
+  async function openServer(page: Page, label = 'Server (root)') {
+    await signIn(page)
+    const asked = page.waitForResponse((r) => new URL(r.url()).pathname === '/api/create-options')
+    await page.getByRole('button', { name: label, exact: true }).click()
+    await expect(page.getByLabel('Connection', { exact: true })).toContainText(/MariaDB 11\.4/)
+    return (await asked).json() as Promise<{ may: object }>
+  }
+
+  /** How many databases of this name the server lists. */
+  const listed = async (page: Page, name: string) =>
+    (
+      await (
+        await query(
+          page,
+          `SELECT COUNT(*) FROM information_schema.SCHEMATA WHERE SCHEMA_NAME = '${name}'`,
+        )
+      ).json()
+    ).rows[0][0]
+
+  /** The New dialog, with its form shown. */
+  async function newDialog(page: Page) {
+    await page.getByRole('button', { name: 'New', exact: true }).click()
+    const dialog = page.getByRole('dialog', { name: 'New' })
+    await expect(dialog.getByLabel('Name')).toBeVisible()
+    return dialog
+  }
+
+  /** The requests the page sends to make something, dry runs and runs alike. */
+  const creates = (page: Page) => {
+    const sent: string[] = []
+    page.on('request', (request) => {
+      if (new URL(request.url()).pathname === '/api/create') sent.push(request.postData() ?? '')
+    })
+    return sent
+  }
+
+  test('makes a database on production after asking, and the sidebar shows it, empty', async ({
+    page,
+  }) => {
+    const name = `made_${run}`
+    made.push(name)
+    await openServer(page)
+    const dialog = await newDialog(page)
+    await expect(dialog.getByRole('heading', { name: 'New database' })).toBeVisible()
+    // The server's own collation is chosen, and the others of its set are a choice away.
+    await expect(dialog.getByLabel('Collation', { exact: true })).toHaveValue(
+      'utf8mb4_uca1400_ai_ci',
+    )
+    await expect(
+      dialog
+        .getByLabel('Collation', { exact: true })
+        .locator('option', { hasText: 'latin1_swedish_ci' }),
+    ).toHaveCount(0)
+    await dialog.getByLabel('Show every character set’s collations').check()
+    await dialog.getByLabel('Collation', { exact: true }).selectOption('latin1_swedish_ci')
+    await dialog.getByLabel('Name').fill(name)
+    await dialog.getByRole('button', { name: 'Review' }).click()
+
+    // On production the Review asks, in red, as the grid's commit does.
+    await expect(dialog.getByRole('heading', { name: 'Create on production?' })).toBeVisible()
+    await expect(dialog.getByRole('region', { name: 'Statements' })).toHaveText(
+      `CREATE DATABASE \`${name}\` CHARACTER SET latin1 COLLATE latin1_swedish_ci;`,
+    )
+    await expect(dialog).toContainText('Server (root) is tagged production.')
+    const create = dialog.getByRole('button', { name: 'Create', exact: true })
+    await expect(create).toHaveClass(/danger/)
+    await create.click()
+
+    await expect(dialog.getByRole('heading', { name: 'Done' })).toBeVisible()
+    await expect(dialog.getByRole('list', { name: 'Statements run' })).toContainText(
+      `CREATE DATABASE \`${name}\` CHARACTER SET latin1 COLLATE latin1_swedish_ci;Ran`,
+    )
+    await expect(dialog.getByRole('status')).toHaveText(`The sidebar shows ${name}, empty.`)
+    await dialog.getByRole('button', { name: 'Close' }).click()
+    await expect(dialog).toHaveCount(0)
+    await expect(page.getByLabel('Schema')).toHaveValue(name)
+    await expect(page.getByRole('list', { name: 'Items' })).toContainText('No tables here.')
+    // The focus is back on New, where it was.
+    await expect(page.getByRole('button', { name: 'New', exact: true })).toBeFocused()
+    const collation = await query(
+      page,
+      `SELECT DEFAULT_COLLATION_NAME FROM information_schema.SCHEMATA WHERE SCHEMA_NAME = '${name}'`,
+    )
+    expect((await collation.json()).rows).toEqual([['latin1_swedish_ci']])
+  })
+
+  test('says the server is likely to refuse a name it has, and shows its refusal', async ({
+    page,
+  }) => {
+    await openServer(page)
+    const dialog = await newDialog(page)
+    await dialog.getByLabel('Name').fill('shop')
+    await dialog.getByRole('button', { name: 'Review' }).click()
+    await expect(dialog.getByRole('alert')).toHaveText(
+      'The server lists a database named "shop" already. The server is likely to refuse it; it decides.',
+    )
+    await dialog.getByRole('button', { name: 'Create anyway' }).click()
+    await expect(dialog.getByRole('list', { name: 'Statements run' })).toContainText(
+      "Refused: ERROR 1007 (HY000): Can't create database 'shop'; database exists",
+    )
+    await expect(dialog.getByRole('status')).toHaveCount(0)
+    // The table that was there still is.
+    await dialog.getByRole('button', { name: 'Close' }).click()
+    await page.getByLabel('Schema').selectOption('shop')
+    await expect(page.getByRole('button', { name: /^customers/ })).toBeVisible()
+  })
+
+  test('says the outcome is unknown when the run’s answer is lost, and offers no Create again', async ({
+    page,
+  }) => {
+    /** The run reaches the server, which makes the database; what it answered never arrives. */
+    const losses: [string, (route: Route) => Promise<void>][] = [
+      ['a reset connection', (route) => route.abort('connectionreset')],
+      [
+        'a proxy’s own answer',
+        (route) =>
+          route.fulfill({
+            status: 504,
+            contentType: 'text/html',
+            body: '<h1>Gateway Timeout</h1>',
+          }),
+      ],
+    ]
+    for (const [how, lose] of losses) {
+      const name = `lost_${how.length}_${run}`
+      made.push(name)
+      await page.unrouteAll()
+      await page.route('**/api/create', async (route) => {
+        if (!JSON.parse(route.request().postData() ?? '{}').plan) return route.continue()
+        await route.fetch()
+        await lose(route)
+      })
+      await openServer(page)
+      const dialog = await newDialog(page)
+      await dialog.getByLabel('Name').fill(name)
+      await dialog.getByRole('button', { name: 'Review' }).click()
+      await dialog.getByRole('button', { name: 'Create', exact: true }).click()
+      await expect(dialog.getByRole('heading', { name: 'Done' }), how).toBeVisible()
+      await expect(dialog.getByRole('status')).toHaveText(
+        'The answer was lost: the database may have been made. The sidebar was read again.',
+      )
+      await expect(dialog.getByRole('list', { name: 'Statements run' })).toContainText(
+        `CREATE DATABASE \`${name}\` CHARACTER SET utf8mb4 COLLATE utf8mb4_uca1400_ai_ci;In doubt`,
+      )
+      await expect(dialog.getByRole('button', { name: /^Create/ })).toHaveCount(0)
+      await expect(dialog.getByRole('alert')).toHaveCount(0)
+      await dialog.getByRole('button', { name: 'Close' }).click()
+      // The server made it, and the sidebar, read again, shows it.
+      await expect(page.getByLabel('Schema')).toHaveValue(name)
+      expect(await listed(page, name)).toBe('1')
+    }
+  })
+
+  test('reads the sidebar again after a run whose outcome is in doubt', async ({ page }) => {
+    const name = `doubt_${run}`
+    made.push(name)
+    // The server makes it, and its answer says it can't tell: as after a lost connection.
+    await page.route('**/api/create', async (route) => {
+      if (!JSON.parse(route.request().postData() ?? '{}').plan) return route.continue()
+      const response = await route.fetch()
+      const { outcomes } = (await response.json()) as { outcomes: { statement: string }[] }
+      const error = { errno: 2013, code: 'HY000', message: 'Lost connection to MySQL server' }
+      await route.fulfill({
+        response,
+        json: { outcomes: outcomes.map((o) => ({ ...o, state: 'in-doubt', error })) },
+      })
+    })
+    await openServer(page)
+    const dialog = await newDialog(page)
+    await dialog.getByLabel('Name').fill(name)
+    await dialog.getByRole('button', { name: 'Review' }).click()
+    await dialog.getByRole('button', { name: 'Create', exact: true }).click()
+    await expect(dialog.getByRole('list', { name: 'Statements run' })).toContainText(
+      'In doubt: whether it ran isn’t known, and MySQL can’t undo it: ERROR 2013 (HY000): Lost connection to MySQL server',
+    )
+    await expect(dialog.getByRole('status')).toHaveText('The sidebar was read again.')
+    await dialog.getByRole('button', { name: 'Close' }).click()
+    await expect(page.getByLabel('Schema')).toHaveValue(name)
+  })
+
+  test('keeps the Review when the server refuses the run before sending it, and Back clears that', async ({
+    page,
+  }) => {
+    const message =
+      'Connection "server" has 2 creates running, the most it takes at once. Try again in a moment.'
+    await page.route('**/api/create', async (route) => {
+      if (!JSON.parse(route.request().postData() ?? '{}').plan) return route.continue()
+      await route.fulfill({ status: 409, json: { error: { code: 'create-limit', message } } })
+    })
+    await openServer(page)
+    const dialog = await newDialog(page)
+    await dialog.getByLabel('Name').fill(`refused_${run}`)
+    await dialog.getByRole('button', { name: 'Review' }).click()
+    await dialog.getByRole('button', { name: 'Create', exact: true }).click()
+    await expect(dialog.getByRole('alert')).toHaveText(message)
+    await expect(dialog.getByRole('heading', { name: 'Create on production?' })).toBeVisible()
+    await expect(dialog.getByRole('button', { name: 'Create', exact: true })).toBeEnabled()
+    await dialog.getByRole('button', { name: 'Back' }).click()
+    await expect(dialog.getByLabel('Name')).toHaveValue(`refused_${run}`)
+    await expect(dialog.getByRole('alert')).toHaveCount(0)
+    expect(await listed(page, `refused_${run}`)).toBe('0')
+  })
+
+  test('sends nothing when cancelled, from the form or after the Review', async ({ page }) => {
+    const sent = creates(page)
+    await openServer(page)
+    let dialog = await newDialog(page)
+    await dialog.getByLabel('Name').fill(`cancelled_${run}`)
+    await dialog.getByRole('button', { name: 'Cancel' }).click()
+    await expect(dialog).toHaveCount(0)
+    dialog = await newDialog(page)
+    await dialog.getByLabel('Name').fill(`cancelled_${run}`)
+    await page.keyboard.press('Escape')
+    await expect(dialog).toHaveCount(0)
+    expect(sent).toEqual([])
+    // A Review asks the server what it would run, and runs nothing; Back and Cancel send no more.
+    dialog = await newDialog(page)
+    await dialog.getByLabel('Name').fill(`cancelled_${run}`)
+    await dialog.getByRole('button', { name: 'Review' }).click()
+    await dialog.getByRole('button', { name: 'Back' }).click()
+    await dialog.getByRole('button', { name: 'Cancel' }).click()
+    await expect(dialog).toHaveCount(0)
+    expect(sent.map((body) => JSON.parse(body).dryRun)).toEqual([true])
+    expect(await listed(page, `cancelled_${run}`)).toBe('0')
+  })
+
+  test('does nothing on Escape or a click outside while it runs, nor once it is done', async ({
+    page,
+  }) => {
+    const name = `held_${run}`
+    made.push(name)
+    let release!: () => void
+    const released = new Promise<void>((resolve) => (release = resolve))
+    let reached!: () => void
+    const running = new Promise<void>((resolve) => (reached = resolve))
+    await page.route('**/api/create', async (route) => {
+      if (JSON.parse(route.request().postData() ?? '{}').plan) {
+        reached()
+        await released
+      }
+      await route.continue()
+    })
+    await openServer(page)
+    const dialog = await newDialog(page)
+    await dialog.getByLabel('Name').fill(name)
+    await dialog.getByRole('button', { name: 'Review' }).click()
+    await dialog.getByRole('button', { name: 'Create', exact: true }).click()
+    await running
+    await expect(dialog.getByRole('button', { name: 'Creating…' })).toBeDisabled()
+    await page.keyboard.press('Escape')
+    await page.mouse.click(5, 5)
+    await expect(dialog).toBeVisible()
+    // Nothing behind it takes a shortcut meanwhile: no editor opens.
+    await page.keyboard.press(`${MOD}+e`)
+    // Nor does the browser's Back take it away, and leaving the page asks first.
+    await expect(page.goBack({ timeout: 2_000 })).rejects.toThrow(/Timeout/)
+    await expect(dialog.getByRole('status', { name: 'Page kept' })).toHaveText(
+      'The browser’s Back was held: the statements are on their way, and leaving now would hide what became of them.',
+    )
+    expect(new URL(page.url()).hash).toBe('#server')
+    expect(await warnsOnLeaving(page)).toBe(true)
+    release()
+    await expect(dialog.getByRole('heading', { name: 'Done' })).toBeVisible()
+    await page.keyboard.press('Escape')
+    await page.mouse.click(5, 5)
+    await expect(dialog).toBeVisible()
+    // A database's Done has nothing that leaving would lose: the sidebar shows it.
+    expect(await warnsOnLeaving(page)).toBe(false)
+    await dialog.getByRole('button', { name: 'Close' }).click()
+    await expect(dialog).toHaveCount(0)
+    await expect(page.getByText('Open a table from the sidebar, or')).toBeVisible()
+    expect(await listed(page, name)).toBe('1')
+  })
+
+  test('isn’t offered to a login that may only read and add rows', async ({ page }) => {
+    expect((await openServer(page, 'Shop (few grants)')).may).toEqual({
+      database: false,
+      user: false,
+      table: false,
+    })
+    await expect(page.getByRole('button', { name: /^customers/ })).toBeVisible()
+    await expect(page.getByRole('button', { name: 'New', exact: true })).toHaveCount(0)
+  })
+
+  test('asks nothing for a read-only viewer, and offers nothing', async ({ page }) => {
+    const asked: string[] = []
+    page.on('request', (request) => {
+      const { pathname } = new URL(request.url())
+      if (pathname.startsWith('/api/create')) asked.push(pathname)
+    })
+    await signIn(page)
+    await page.getByRole('button', { name: 'Shop (read-only)', exact: true }).click()
+    await expect(page.getByRole('button', { name: /^customers/ })).toBeVisible()
+    // What the workspace asks as it opens is asked by now: a request made after it has its answer.
+    await page.evaluate(() => fetch('/api/connections', { headers: { 'x-db-admin': '1' } }))
+    expect(asked).toEqual([])
+    await expect(page.getByRole('button', { name: 'New', exact: true })).toHaveCount(0)
+  })
+
+  // The dialog and its forms are one file of their own: a visit that makes nothing never
+  // downloads it, and New downloads nothing else.
+  test('fetches New’s code when it is first opened: one script', async ({ page }) => {
+    const scripts: string[] = []
+    page.on('request', (request) => {
+      if (request.resourceType() === 'script') scripts.push(new URL(request.url()).pathname)
+    })
+    await openServer(page)
+    await expect(page.getByRole('button', { name: 'New', exact: true })).toBeVisible()
+    expect(scripts).toHaveLength(1)
+    let dialog = await newDialog(page)
+    expect(scripts).toHaveLength(2)
+    expect(scripts[1]).toMatch(/\/assets\/CreateDialog-[\w-]+\.js$/)
+    // The User and Table forms are in the same file.
+    await dialog.getByRole('radio', { name: 'User' }).check()
+    await expect(dialog.getByRole('heading', { name: 'New user' })).toBeVisible()
+    await dialog.getByRole('radio', { name: 'Table' }).check()
+    await expect(dialog.getByRole('heading', { name: 'New table' })).toBeVisible()
+    await dialog.getByRole('button', { name: 'Cancel' }).click()
+    dialog = await newDialog(page)
+    await expect(dialog.getByLabel('Name', { exact: true })).toBeVisible()
+    expect(scripts).toHaveLength(2)
+  })
+})
+
+test.describe('making a user with New', () => {
+  /** In every name made, so that a test run again finds none of its logins there. */
+  const run = Date.now().toString(36)
+  /** The logins and databases a test made, dropped after it. */
+  let logins: string[] = []
+  let databases: string[] = []
+
+  /** One statement on the server's root connection, and its rows. */
+  const query = async (page: Page, sql: string) => {
+    const response = await page.request.post('/api/query', {
+      headers: { 'x-db-admin': '1' },
+      data: { connection: 'server', sql },
+    })
+    expect(response.ok(), await response.text()).toBe(true)
+    return ((await response.json()) as { rows: (string | null)[][] }).rows
+  }
+
+  test.afterEach(async ({ page }) => {
+    for (const name of logins) {
+      for (const [host] of await query(
+        page,
+        `SELECT Host FROM mysql.user WHERE User = '${name}'`,
+      )) {
+        await query(page, `DROP USER '${name}'@'${host}'`)
+      }
+    }
+    for (const name of databases) await query(page, `DROP DATABASE IF EXISTS \`${name}\``)
+    logins = []
+    databases = []
+  })
+
+  /** Opens the root connection, and answers with the host the server sees the tool come from. */
+  async function openServer(page: Page): Promise<string> {
+    await signIn(page)
+    await page.getByRole('button', { name: 'Server (root)', exact: true }).click()
+    await expect(page.getByLabel('Connection', { exact: true })).toContainText(/MariaDB 11\.4/)
+    const [[user]] = await query(page, 'SELECT USER()')
+    return user!.slice(user!.lastIndexOf('@') + 1)
+  }
+
+  /** The New dialog with its User form. */
+  async function userDialog(page: Page) {
+    await page.getByRole('button', { name: 'New', exact: true }).click()
+    const dialog = page.getByRole('dialog', { name: 'New' })
+    await dialog.getByRole('radio', { name: 'User' }).check()
+    await expect(dialog.getByRole('heading', { name: 'New user' })).toBeVisible()
+    return dialog
+  }
+
+  /** Every value the page keeps in its storage and cookies, as one text. */
+  const stored = (page: Page) =>
+    page.evaluate(async () => {
+      const values = [document.cookie]
+      for (const storage of [localStorage, sessionStorage]) {
+        for (let i = 0; i < storage.length; i++) {
+          const key = storage.key(i)!
+          values.push(key, storage.getItem(key) ?? '')
+        }
+      }
+      const databases = (await indexedDB.databases?.()) ?? []
+      values.push(...databases.map((d) => d.name ?? ''))
+      return values.join('\n')
+    })
+
+  /** The bodies of the requests the page sends to make something. */
+  const creates = (page: Page) => {
+    const sent: string[] = []
+    page.on('request', (request) => {
+      if (new URL(request.url()).pathname === '/api/create') sent.push(request.postData() ?? '')
+    })
+    return sent
+  }
+
+  test('makes a login on production with a password made in the browser, shown once, and kept nowhere', async ({
+    page,
+  }) => {
+    await page.context().grantPermissions(['clipboard-read', 'clipboard-write'])
+    const name = `u_${run}`
+    logins.push(name)
+    const sent = creates(page)
+    const here = await openServer(page)
+    const dialog = await userDialog(page)
+    await dialog.getByLabel('Name', { exact: true }).fill(name)
+    // The host the tool comes from is chosen; the password is made here.
+    await expect(dialog.getByRole('radio', { name: `This machine (${here})` })).toBeChecked()
+    await expect(
+      dialog.getByRole('radio', {
+        name: 'Generate one: 24 characters, shown once the login is made',
+      }),
+    ).toBeChecked()
+    await dialog.getByRole('radio', { name: 'Databases the server has' }).check()
+    await dialog.getByLabel('Database 1', { exact: true }).selectOption('shop')
+    await dialog.getByLabel('Privileges on database 1').selectOption('Read and write rows')
+    await dialog.getByRole('button', { name: 'Review' }).click()
+
+    await expect(dialog.getByRole('heading', { name: 'Create on production?' })).toBeVisible()
+    const account = `\`${name}\`@\`${here}\``
+    await expect(dialog.getByRole('region', { name: 'Statements' })).toHaveText(
+      [
+        `CREATE USER ${account} IDENTIFIED BY PASSWORD <password>;`,
+        "SET SESSION sql_mode = CONCAT(@@SESSION.sql_mode, ',NO_AUTO_CREATE_USER');",
+        `GRANT SELECT, INSERT, UPDATE, DELETE ON \`shop\`.* TO ${account};`,
+      ].join('\n'),
+    )
+    await expect(dialog.getByRole('status')).toHaveText(
+      'MariaDB is sent the password’s mysql_native_password hash, not the password: its logs and replicas get the hash alone.',
+    )
+    await dialog.getByRole('button', { name: 'Create', exact: true }).click()
+
+    await expect(dialog.getByRole('heading', { name: 'Done' })).toBeVisible()
+    await expect(
+      dialog.getByRole('list', { name: 'Statements run' }).getByRole('listitem'),
+    ).toHaveText([
+      `CREATE USER ${account} IDENTIFIED BY PASSWORD <password>;Ran`,
+      "SET SESSION sql_mode = CONCAT(@@SESSION.sql_mode, ',NO_AUTO_CREATE_USER');Ran",
+      `GRANT SELECT, INSERT, UPDATE, DELETE ON \`shop\`.* TO ${account};Ran`,
+    ])
+    const shown = dialog.getByRole('region', { name: 'Password' })
+    await expect(shown).toContainText(`The password of ${name}@${here}, shown this once`)
+    const password = (await shown.locator('code').textContent())!
+    expect(password).toMatch(/^[A-Za-z0-9\-_.~]{24}$/)
+    await shown.getByRole('button', { name: 'Copy' }).click()
+    await expect(shown.getByRole('status')).toHaveText('Copied.')
+    expect(await page.evaluate(() => navigator.clipboard.readText())).toBe(password)
+
+    // While it shows, Escape and a click outside leave it there.
+    await page.keyboard.press('Escape')
+    await page.mouse.click(5, 5)
+    await expect(shown.locator('code')).toHaveText(password)
+    // The password went with the run alone, and nothing in the page's storage has it.
+    expect(sent.map((body) => JSON.parse(body).password)).toEqual([undefined, password])
+    expect(await stored(page)).not.toContain(password)
+
+    // It is the login's: the server's hash of it is the one it keeps.
+    const [[same]] = await query(
+      page,
+      `SELECT authentication_string = PASSWORD('${password}') FROM mysql.user WHERE User = '${name}' AND Host = '${here}'`,
+    )
+    expect(same).toBe('1')
+    const grants = (await query(page, `SHOW GRANTS FOR '${name}'@'${here}'`)).map(([g]) => g)
+    expect(grants).toContain(
+      `GRANT SELECT, INSERT, UPDATE, DELETE ON \`shop\`.* TO \`${name}\`@\`${here}\``,
+    )
+    await dialog.getByRole('button', { name: 'Close' }).click()
+    await expect(dialog).toHaveCount(0)
+    expect(await stored(page)).not.toContain(password)
+  })
+
+  test('keeps the page while Done shows the password, and says to copy it by hand where the browser has no clipboard', async ({
+    page,
+  }) => {
+    const name = `keep_${run}`
+    logins.push(name)
+    await openServer(page)
+    const dialog = await userDialog(page)
+    await dialog.getByLabel('Name', { exact: true }).fill(name)
+    await dialog.getByRole('button', { name: 'Review' }).click()
+    await dialog.getByRole('button', { name: 'Create', exact: true }).click()
+    const shown = dialog.getByRole('region', { name: 'Password' })
+    const password = (await shown.locator('code').textContent())!
+    expect(password).toMatch(/^[A-Za-z0-9\-_.~]{24}$/)
+
+    // A page that isn't a secure context (http on a LAN address) is given no clipboard.
+    await page.evaluate(() =>
+      Object.defineProperty(Navigator.prototype, 'clipboard', {
+        get: () => undefined,
+        configurable: true,
+      }),
+    )
+    await shown.getByRole('button', { name: 'Copy' }).click()
+    await expect(shown.getByRole('status')).toHaveText(
+      'The browser wouldn’t copy it: select it and copy it.',
+    )
+
+    // The browser's Back, as a person presses it, is held, and said; the password stays.
+    const kept = dialog.getByRole('status', { name: 'Page kept' })
+    await expect(kept).toHaveCount(0)
+    await expect(page.goBack({ timeout: 2_000 })).rejects.toThrow(/Timeout/)
+    await expect(kept).toHaveText(
+      'The browser’s Back was held: leaving now loses the password, shown this once. Copy it first, then Close.',
+    )
+    await expect(shown.locator('code')).toHaveText(password)
+    expect(new URL(page.url()).hash).toBe('#server')
+    // A reload, or closing the tab, asks first.
+    expect(await warnsOnLeaving(page)).toBe(true)
+
+    // Once Done is closed, nothing is held: Back goes back.
+    await dialog.getByRole('button', { name: 'Close' }).click()
+    await expect(dialog).toHaveCount(0)
+    expect(await warnsOnLeaving(page)).toBe(false)
+    await page.goBack()
+    await expect(page.getByRole('list', { name: 'Connections' })).toBeVisible()
+  })
+
+  test('says at its field what holds the Review back, and names each warning for a screen reader', async ({
+    page,
+  }) => {
+    await openServer(page)
+    const dialog = await userDialog(page)
+    const review = dialog.getByRole('button', { name: 'Review' })
+    const name = dialog.getByLabel('Name', { exact: true })
+    await expect(name).toHaveAccessibleDescription(
+      'Another app’s login of this name, at a wider host such as %, loses its connections from this login’s host to this one.',
+    )
+    await name.fill(`fields_${run}`)
+    const anyHost = dialog.getByRole('radio', { name: 'Any host (%)' })
+    await anyHost.check()
+    await expect(anyHost).toHaveAccessibleDescription(
+      'Anyone who reaches the server may sign in as this login, with its password.',
+    )
+
+    // A password pasted with a tab in it is refused here, in the server's words.
+    await dialog.getByRole('radio', { name: 'Type one' }).check()
+    const typed = dialog.getByLabel('New password')
+    await typed.fill('abc\tdef-GH1')
+    await expect(typed).toHaveValue('abc\tdef-GH1')
+    await expect(typed).toHaveAccessibleDescription('The password can’t hold control characters.')
+    await expect(typed).toHaveAttribute('aria-invalid', 'true')
+    await expect(review).toBeDisabled()
+    await typed.fill('abc-def-GH1')
+    await expect(typed).toHaveAccessibleDescription('')
+    await expect(review).toBeEnabled()
+
+    // A row with nothing ticked says so; moved to another database, it starts again from Read.
+    await dialog.getByRole('radio', { name: 'Databases the server has' }).check()
+    await expect(dialog.getByLabel('Database 1', { exact: true })).toHaveValue('depot')
+    const privileges = dialog.getByLabel('Privileges on database 1')
+    await privileges.selectOption('Choose…')
+    await expect(dialog.getByRole('group', { name: 'Grant 1' })).toContainText(
+      'Nothing is ticked: tick what it may do here, or remove this database.',
+    )
+    await expect(review).toBeDisabled()
+    await dialog.getByLabel('Database 1', { exact: true }).selectOption('shop')
+    await expect(privileges).toHaveValue('read')
+    await expect(review).toBeEnabled()
+    await dialog.getByRole('button', { name: 'Cancel' }).click()
+    await expect(dialog).toHaveCount(0)
+  })
+
+  test('sends nothing when cancelled, and a Review sends no password', async ({ page }) => {
+    const sent = creates(page)
+    await openServer(page)
+    let dialog = await userDialog(page)
+    await dialog.getByLabel('Name', { exact: true }).fill(`cancelled_${run}`)
+    await dialog.getByRole('button', { name: 'Cancel' }).click()
+    await expect(dialog).toHaveCount(0)
+    dialog = await userDialog(page)
+    await dialog.getByLabel('Name', { exact: true }).fill(`cancelled_${run}`)
+    await dialog.getByRole('radio', { name: 'Type one' }).check()
+    const typed = dialog.getByLabel('New password')
+    await expect(typed).toHaveAttribute('autocomplete', 'new-password')
+    await expect(typed).toHaveAttribute('type', 'password')
+    await typed.fill('Typed-pw-123')
+    await dialog.getByRole('button', { name: 'Review' }).click()
+    await expect(dialog.getByRole('region', { name: 'Statements' })).toContainText('<password>')
+    await dialog.getByRole('button', { name: 'Back' }).click()
+    await dialog.getByRole('button', { name: 'Cancel' }).click()
+    await expect(dialog).toHaveCount(0)
+    expect(sent.map((body) => JSON.parse(body))).toEqual([
+      expect.objectContaining({ dryRun: true, make: expect.objectContaining({ kind: 'user' }) }),
+    ])
+    expect(sent.join('')).not.toContain('Typed-pw-123')
+    expect(
+      await query(page, `SELECT User FROM mysql.user WHERE User = 'cancelled_${run}'`),
+    ).toEqual([])
+  })
+
+  test('brings the form back when CREATE USER is refused: nothing was made', async ({ page }) => {
+    const name = `twice_${run}`
+    logins.push(name)
+    await openServer(page)
+    await query(page, `CREATE USER '${name}'@'%' IDENTIFIED BY 'first-pw-1'`)
+    const dialog = await userDialog(page)
+    await dialog.getByLabel('Name', { exact: true }).fill(name)
+    await dialog.getByRole('radio', { name: 'Any host (%)' }).check()
+    await expect(dialog).toContainText('Anyone who reaches the server may sign in as this login')
+    await dialog.getByRole('button', { name: 'Review' }).click()
+    await dialog.getByRole('button', { name: 'Create', exact: true }).click()
+    await expect(dialog.getByRole('alert')).toHaveText(
+      'CREATE USER was refused: ERROR 1396 (HY000): The server has a login of this name at this host already, or won’t make it.',
+    )
+    await expect(dialog.getByRole('heading', { name: 'New user' })).toBeVisible()
+    await expect(dialog.getByLabel('Name', { exact: true })).toHaveValue(name)
+    await expect(dialog.getByRole('region', { name: 'Password' })).toHaveCount(0)
+  })
+
+  test('hands the SQL editor only what didn’t run, once the login was made, and never its password', async ({
+    page,
+  }) => {
+    const name = `half_${run}`
+    logins.push(name)
+    databases.push(name)
+    const here = await openServer(page)
+    // A database of its name is there already: its CREATE DATABASE is refused after the login.
+    await query(page, `CREATE DATABASE \`${name}\``)
+    const dialog = await userDialog(page)
+    await dialog.getByLabel('Name', { exact: true }).fill(name)
+    await dialog.getByRole('radio', { name: 'Type one' }).check()
+    // With a quote and a backslash, which JSON and SQL write otherwise, and a part that no name
+    // or statement here has and nothing writes otherwise.
+    const unique = `Kept${run}Nowhere`
+    const typed = `Typed'pw\\-${unique}`
+    await dialog.getByLabel('New password').fill(typed)
+    await dialog
+      .getByRole('radio', { name: 'A new database of its name, with every privilege' })
+      .check()
+    await dialog.getByRole('button', { name: 'Review' }).click()
+    await expect(dialog.getByRole('alert')).toHaveText(
+      `The server lists a database named "${name}" already. The server is likely to refuse it; it decides.`,
+    )
+    await dialog.getByRole('button', { name: 'Create anyway' }).click()
+    const account = `\`${name}\`@\`${here}\``
+    const escaped = name.replaceAll('_', '\\_')
+    await expect(
+      dialog.getByRole('list', { name: 'Statements run' }).getByRole('listitem'),
+    ).toHaveText([
+      `CREATE USER ${account} IDENTIFIED BY PASSWORD <password>;Ran`,
+      `CREATE DATABASE \`${name}\`;Refused: ERROR 1007 (HY000): Can't create database '${name}'; database exists`,
+      "SET SESSION sql_mode = CONCAT(@@SESSION.sql_mode, ',NO_AUTO_CREATE_USER');Not run",
+      `GRANT ALL PRIVILEGES ON \`${escaped}\`.* TO ${account};Not run`,
+    ])
+    // The login was made: its password shows, typed as it was.
+    await expect(dialog.getByRole('region', { name: 'Password' }).locator('code')).toHaveText(typed)
+    // On MariaDB, what the editor's GRANTs could do without this run's session is said.
+    const offer = dialog.getByRole('button', { name: 'Open them in a SQL editor' })
+    await expect(offer).toHaveAccessibleDescription(
+      'The editor runs each statement on a connection of its own, without the NO_AUTO_CREATE_USER this run added: where the server’s sql_mode lacks it, a GRANT to a login that is gone by then makes that login again, with no password.',
+    )
+    await offer.click()
+    await expect(
+      dialog.getByRole('button', { name: 'Opened in a SQL editor, behind this' }),
+    ).toBeDisabled()
+    await dialog.getByRole('button', { name: 'Close' }).click()
+    await expect(dialog).toHaveCount(0)
+    const editor = page.locator('.tab-body:not([hidden]) .cm-content')
+    await expect(editor).toHaveText(
+      `CREATE DATABASE \`${name}\`;GRANT ALL PRIVILEGES ON \`${escaped}\`.* TO ${account};`,
+    )
+    // Its saved tabs, its history and the page's storage hold no password: as typed, as JSON
+    // writes it, or any part of it that no way of writing changes.
+    const kept = await stored(page)
+    expect(kept).toContain(`GRANT ALL PRIVILEGES ON`)
+    for (const form of [typed, JSON.stringify(typed).slice(1, -1), unique]) {
+      expect(kept).not.toContain(form)
+    }
+  })
+
+  test('offers no SQL editor where CREATE USER is in doubt, and shows the password in case it was made', async ({
+    page,
+  }) => {
+    const name = `doubt_${run}`
+    logins.push(name)
+    // The server makes the login; its answer says the first statement's outcome can't be told.
+    await page.route('**/api/create', async (route) => {
+      if (!JSON.parse(route.request().postData() ?? '{}').plan) return route.continue()
+      const response = await route.fetch()
+      const { outcomes } = (await response.json()) as { outcomes: { statement: string }[] }
+      const error = {
+        errno: 2013,
+        code: 'HY000',
+        message: 'No answer came: whether it ran isn’t known.',
+      }
+      await route.fulfill({
+        response,
+        json: {
+          outcomes: outcomes.map((o, i) =>
+            i === 0
+              ? { ...o, state: 'in-doubt', error }
+              : { statement: o.statement, state: 'not-run' },
+          ),
+        },
+      })
+    })
+    await openServer(page)
+    const dialog = await userDialog(page)
+    await dialog.getByLabel('Name', { exact: true }).fill(name)
+    await dialog.getByRole('radio', { name: 'Databases the server has' }).check()
+    await dialog.getByLabel('Database 1', { exact: true }).selectOption('shop')
+    await dialog.getByRole('button', { name: 'Review' }).click()
+    await dialog.getByRole('button', { name: 'Create', exact: true }).click()
+    await expect(dialog.getByRole('list', { name: 'Statements run' })).toContainText(
+      'In doubt: whether it ran isn’t known, and MySQL can’t undo it: ERROR 2013 (HY000): No answer came',
+    )
+    await expect(dialog.getByRole('region', { name: 'Password' })).toContainText(
+      `If it was made, the password of ${name}@`,
+    )
+    await expect(dialog.getByRole('button', { name: /SQL editor/ })).toHaveCount(0)
+  })
+
+  test('offers a user for a database just made, granted everything there', async ({ page }) => {
+    const name = `forit_${run}`
+    logins.push(name)
+    databases.push(name)
+    const here = await openServer(page)
+    await page.getByRole('button', { name: 'New', exact: true }).click()
+    const dialog = page.getByRole('dialog', { name: 'New' })
+    await dialog.getByLabel('Name', { exact: true }).fill(name)
+    await dialog.getByRole('button', { name: 'Review' }).click()
+    await dialog.getByRole('button', { name: 'Create', exact: true }).click()
+    await dialog.getByRole('button', { name: 'New user for it' }).click()
+    await expect(dialog.getByRole('heading', { name: 'New user' })).toBeVisible()
+    await expect(dialog.getByLabel('Name', { exact: true })).toHaveValue(name)
+    await expect(dialog.getByLabel('Database 1', { exact: true })).toHaveValue(name)
+    await expect(dialog.getByLabel('Privileges on database 1')).toHaveValue('all')
+    await dialog.getByRole('button', { name: 'Review' }).click()
+    const account = `\`${name}\`@\`${here}\``
+    await expect(dialog.getByRole('region', { name: 'Statements' })).toContainText(
+      `GRANT ALL PRIVILEGES ON \`${name.replaceAll('_', '\\_')}\`.* TO ${account};`,
+    )
+    await dialog.getByRole('button', { name: 'Create', exact: true }).click()
+    await expect(dialog.getByRole('region', { name: 'Password' })).toBeVisible()
+    expect(await query(page, `SELECT User FROM mysql.user WHERE User = '${name}'`)).toEqual([
+      [name],
+    ])
+  })
+})
+
+test.describe('making a table with New', () => {
+  /** In every name made, so that a test run again finds none of its tables there. */
+  const run = Date.now().toString(36)
+  /** The tables and databases a test made, dropped after it. */
+  let tables: [string, string][] = []
+  let databases: string[] = []
+
+  /** One statement on the server's root connection, and its rows. */
+  const query = async (page: Page, sql: string) => {
+    const response = await page.request.post('/api/query', {
+      headers: { 'x-db-admin': '1' },
+      data: { connection: 'server', sql },
+    })
+    expect(response.ok(), await response.text()).toBe(true)
+    return ((await response.json()) as { rows: (string | null)[][] }).rows
+  }
+
+  test.afterEach(async ({ page }) => {
+    for (const [database, name] of tables) {
+      await query(page, `DROP TABLE IF EXISTS \`${database}\`.\`${name}\``)
+    }
+    for (const name of databases) await query(page, `DROP DATABASE IF EXISTS \`${name}\``)
+    tables = []
+    databases = []
+  })
+
+  /** Opens a connection by its label, its sidebar on `schema`. */
+  async function openAt(page: Page, schema: string, label = 'Server (root)') {
+    await signIn(page)
+    await page.getByRole('button', { name: label, exact: true }).click()
+    await expect(page.getByLabel('Connection', { exact: true })).toContainText(/MariaDB 11\.4/)
+    await page.getByLabel('Schema').selectOption(schema)
+    await expect(page.getByLabel('Schema')).toHaveValue(schema)
+  }
+
+  /** The New dialog with its Table form. */
+  async function tableDialog(page: Page, choose = true) {
+    await page.getByRole('button', { name: 'New', exact: true }).click()
+    const dialog = page.getByRole('dialog', { name: 'New' })
+    if (choose) await dialog.getByRole('radio', { name: 'Table' }).check()
+    await expect(dialog.getByRole('heading', { name: 'New table' })).toBeVisible()
+    return dialog
+  }
+
+  /** The requests the page sends to make something, dry runs and runs alike. */
+  const creates = (page: Page) => {
+    const sent: string[] = []
+    page.on('request', (request) => {
+      if (new URL(request.url()).pathname === '/api/create') sent.push(request.postData() ?? '')
+    })
+    return sent
+  }
+
+  /** The tables of this name in `database`, as the server lists them. */
+  const listed = async (page: Page, database: string, name: string) =>
+    (
+      await query(
+        page,
+        `SELECT TABLE_NAME FROM information_schema.TABLES WHERE TABLE_SCHEMA = '${database}' AND TABLE_NAME = '${name}'`,
+      )
+    ).length
+
+  test('makes a table in the sidebar’s database on production, and opens it there on its Structure', async ({
+    page,
+  }) => {
+    const name = `items_${run}`
+    tables.push(['depot', name])
+    await openAt(page, 'depot')
+    const dialog = await tableDialog(page)
+    // The sidebar's database is chosen, and the first row is the usual id.
+    await expect(dialog.getByRole('combobox', { name: 'Database' })).toHaveValue('depot')
+    const id = dialog.getByRole('group', { name: 'Column 1' })
+    await expect(id.getByLabel('Column name')).toHaveValue('id')
+    await expect(id.getByLabel('Type')).toHaveValue('BIGINT')
+    await expect(id.getByLabel('Unsigned')).toBeChecked()
+    await expect(id.getByLabel('Auto-increment')).toBeChecked()
+    await expect(id.getByLabel('Primary key')).toBeChecked()
+    await expect(id.getByLabel('Null')).not.toBeChecked()
+    await dialog.getByLabel('Name', { exact: true }).fill(name)
+
+    await dialog.getByRole('button', { name: 'Add a column' }).click()
+    const title = dialog.getByRole('group', { name: 'Column 2' })
+    await title.getByLabel('Column name').fill('title')
+    await title.getByLabel('Length').fill('80')
+    await title.getByLabel('Index').selectOption('unique')
+
+    await dialog.getByRole('button', { name: 'Add a column' }).click()
+    const price = dialog.getByRole('group', { name: 'Column 3' })
+    await price.getByLabel('Column name').fill('price')
+    await price.getByLabel('Type').selectOption('DECIMAL')
+    await expect(price.getByLabel('Length')).toHaveValue('10,2')
+    await price.getByLabel('Default', { exact: true }).selectOption('value')
+    await price.getByLabel('Default value').fill('0.00')
+
+    await dialog.getByRole('button', { name: 'Add a column' }).click()
+    const made = dialog.getByRole('group', { name: 'Column 4' })
+    await made.getByLabel('Column name').fill('made')
+    await made.getByLabel('Type').selectOption('DATETIME')
+    // Now is a default of DATETIME's and TIMESTAMP's alone.
+    await expect(
+      made.getByLabel('Default', { exact: true }).locator('option[value="now"]'),
+    ).toBeEnabled()
+    await made.getByLabel('Default', { exact: true }).selectOption('now')
+    await made.getByLabel('On update now').check()
+
+    await dialog.getByRole('button', { name: 'Add a column' }).click()
+    const state = dialog.getByRole('group', { name: 'Column 5' })
+    await state.getByLabel('Column name').fill('state')
+    await state.getByLabel('Type').selectOption('ENUM')
+    await state.getByLabel('Values').fill("new\nit's")
+    await state.getByLabel('Null').check()
+    await state.getByLabel('Default', { exact: true }).selectOption('null')
+    await expect(state.getByLabel('Unsigned')).toHaveCount(0)
+
+    await dialog.getByRole('button', { name: 'Review' }).click()
+    await expect(dialog.getByRole('heading', { name: 'Create on production?' })).toBeVisible()
+    const statement = [
+      `CREATE TABLE \`depot\`.\`${name}\` (`,
+      '  `id` BIGINT UNSIGNED NOT NULL AUTO_INCREMENT,',
+      '  `title` VARCHAR(80) NOT NULL,',
+      '  `price` DECIMAL(10,2) NOT NULL DEFAULT 0.00,',
+      '  `made` DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,',
+      "  `state` ENUM('new','it''s') NULL DEFAULT NULL,",
+      '  PRIMARY KEY (`id`),',
+      '  UNIQUE (`title`)',
+      ');',
+    ].join('\n')
+    await expect(dialog.getByRole('region', { name: 'Statements' })).toHaveText(statement)
+    const create = dialog.getByRole('button', { name: 'Create', exact: true })
+    await expect(create).toHaveClass(/danger/)
+    await create.click()
+
+    await expect(dialog.getByRole('heading', { name: 'Done' })).toBeVisible()
+    await expect(dialog.getByRole('list', { name: 'Statements run' })).toContainText('Ran')
+    await expect(dialog.getByRole('status')).toHaveText(
+      `The sidebar shows depot, and ${name} is open on its Structure.`,
+    )
+    await dialog.getByRole('button', { name: 'Close' }).click()
+    await expect(dialog).toHaveCount(0)
+    await expect(page.getByLabel('Schema')).toHaveValue('depot')
+    await expect(page.getByRole('button', { name: new RegExp(`^${name}`) })).toBeVisible()
+    await expect(page.getByRole('tab', { name: new RegExp(name) })).toBeVisible()
+    await expect(page.getByRole('button', { name: 'Structure' })).toHaveAttribute(
+      'aria-pressed',
+      'true',
+    )
+    const columns = page.getByRole('table', { name: 'Columns' })
+    await expect(columns.getByRole('row')).toHaveCount(6)
+    await expect(columns).toContainText('decimal(10,2)')
+    await expect(columns).toContainText("enum('new','it''s')")
+    expect(
+      await query(
+        page,
+        `SELECT COLUMN_NAME, COLUMN_TYPE, IS_NULLABLE, COLUMN_DEFAULT, EXTRA FROM information_schema.COLUMNS WHERE TABLE_SCHEMA = 'depot' AND TABLE_NAME = '${name}' ORDER BY ORDINAL_POSITION`,
+      ),
+    ).toEqual([
+      ['id', 'bigint(20) unsigned', 'NO', null, 'auto_increment'],
+      ['title', 'varchar(80)', 'NO', null, ''],
+      ['price', 'decimal(10,2)', 'NO', '0.00', ''],
+      ['made', 'datetime', 'NO', 'current_timestamp()', 'on update current_timestamp()'],
+      ['state', "enum('new','it''s')", 'YES', 'NULL', ''],
+    ])
+  })
+
+  test('says what the server would refuse before anything is sent, at the Review', async ({
+    page,
+  }) => {
+    const sent = creates(page)
+    await openAt(page, 'depot')
+    const dialog = await tableDialog(page)
+    await dialog.getByLabel('Name', { exact: true }).fill(`refused_${run}`)
+    await dialog.getByRole('button', { name: 'Add a column' }).click()
+    const body = dialog.getByRole('group', { name: 'Column 2' })
+    await body.getByLabel('Column name').fill('body')
+    await body.getByLabel('Type').selectOption('TEXT')
+    // TEXT takes no index here: there is none to choose, nor a VARCHAR too long for one.
+    await expect(body.getByLabel('Index')).toBeDisabled()
+    await body.getByLabel('Type').selectOption('VARCHAR')
+    await body.getByLabel('Length').fill('1000')
+    await expect(body.getByLabel('Index')).toBeDisabled()
+    await body.getByLabel('Length').fill('700')
+    await body.getByLabel('Index').selectOption('index')
+    // What the form takes as typed, the server checks: a whole number's default is one.
+    await dialog.getByRole('button', { name: 'Add a column' }).click()
+    const stock = dialog.getByRole('group', { name: 'Column 3' })
+    await stock.getByLabel('Column name').fill('stock')
+    await stock.getByLabel('Type').selectOption('INT')
+    await stock.getByLabel('Default', { exact: true }).selectOption('value')
+    await stock.getByLabel('Default value').fill('ten')
+    await dialog.getByRole('button', { name: 'Review' }).click()
+    await expect(dialog.getByRole('alert')).toHaveText(
+      'Column "stock": its default isn’t a whole number from -2147483648 to 2147483647.',
+    )
+    await expect(dialog.getByRole('heading', { name: 'New table' })).toBeVisible()
+    await stock.getByLabel('Default value').fill('10')
+    await dialog.getByRole('button', { name: 'Review' }).click()
+    await expect(dialog.getByRole('heading', { name: 'Create on production?' })).toBeVisible()
+    await dialog.getByRole('button', { name: 'Back' }).click()
+    await dialog.getByRole('button', { name: 'Cancel' }).click()
+    expect(sent.map((b) => JSON.parse(b).dryRun)).toEqual([true, true])
+    expect(await listed(page, 'depot', `refused_${run}`)).toBe(0)
+  })
+
+  test('sends nothing when cancelled, and opens the Review’s statement in a SQL editor for what the form can’t write', async ({
+    page,
+  }) => {
+    const sent = creates(page)
+    const name = `cancelled_${run}`
+    await openAt(page, 'depot')
+    let dialog = await tableDialog(page)
+    await dialog.getByLabel('Name', { exact: true }).fill(name)
+    await dialog.getByRole('button', { name: 'Cancel' }).click()
+    await expect(dialog).toHaveCount(0)
+    dialog = await tableDialog(page)
+    await page.keyboard.press('Escape')
+    await expect(dialog).toHaveCount(0)
+    expect(sent).toEqual([])
+    dialog = await tableDialog(page)
+    await dialog.getByLabel('Name', { exact: true }).fill(name)
+    await dialog.getByRole('button', { name: 'Review' }).click()
+    await dialog.getByRole('button', { name: 'Open in a SQL editor' }).click()
+    await expect(dialog).toHaveCount(0)
+    await expect(page.locator('.tab-body:not([hidden]) .cm-content')).toContainText(
+      `CREATE TABLE \`depot\`.\`${name}\` (`,
+    )
+    expect(sent.map((b) => JSON.parse(b).dryRun)).toEqual([true])
+    expect(await listed(page, 'depot', name)).toBe(0)
+  })
+
+  test('does nothing on Escape or a click outside while it runs, nor once it is done, and holds the page meanwhile', async ({
+    page,
+  }) => {
+    const name = `held_${run}`
+    tables.push(['depot', name])
+    let release!: () => void
+    const released = new Promise<void>((resolve) => (release = resolve))
+    let reached!: () => void
+    const running = new Promise<void>((resolve) => (reached = resolve))
+    await page.route('**/api/create', async (route) => {
+      if (JSON.parse(route.request().postData() ?? '{}').plan) {
+        reached()
+        await released
+      }
+      await route.continue()
+    })
+    await openAt(page, 'depot')
+    const dialog = await tableDialog(page)
+    await dialog.getByLabel('Name', { exact: true }).fill(name)
+    await dialog.getByRole('button', { name: 'Review' }).click()
+    await dialog.getByRole('button', { name: 'Create', exact: true }).click()
+    await running
+    await expect(dialog.getByRole('button', { name: 'Creating…' })).toBeDisabled()
+    await page.keyboard.press('Escape')
+    await page.mouse.click(5, 5)
+    await expect(dialog).toBeVisible()
+    await expect(page.goBack({ timeout: 2_000 })).rejects.toThrow(/Timeout/)
+    await expect(dialog.getByRole('status', { name: 'Page kept' })).toBeVisible()
+    expect(await warnsOnLeaving(page)).toBe(true)
+    release()
+    await expect(dialog.getByRole('heading', { name: 'Done' })).toBeVisible()
+    await page.keyboard.press('Escape')
+    await page.mouse.click(5, 5)
+    await expect(dialog).toBeVisible()
+    expect(await warnsOnLeaving(page)).toBe(false)
+    await dialog.getByRole('button', { name: 'Close' }).click()
+    await expect(page.getByRole('tab', { name: new RegExp(name) })).toBeVisible()
+    expect(await listed(page, 'depot', name)).toBe(1)
+  })
+
+  test('offers a table in a database just made, there', async ({ page }) => {
+    const database = `fortable_${run}`
+    databases.push(database)
+    await openAt(page, 'depot')
+    await page.getByRole('button', { name: 'New', exact: true }).click()
+    const dialog = page.getByRole('dialog', { name: 'New' })
+    await dialog.getByLabel('Name', { exact: true }).fill(database)
+    await dialog.getByRole('button', { name: 'Review' }).click()
+    await dialog.getByRole('button', { name: 'Create', exact: true }).click()
+    await dialog.getByRole('button', { name: 'New table' }).click()
+    await expect(dialog.getByRole('heading', { name: 'New table' })).toBeVisible()
+    await expect(dialog.getByRole('combobox', { name: 'Database' })).toHaveValue(database)
+    await dialog.getByLabel('Name', { exact: true }).fill('first')
+    await dialog.getByRole('button', { name: 'Review' }).click()
+    await dialog.getByRole('button', { name: 'Create', exact: true }).click()
+    await expect(dialog.getByRole('status')).toHaveText(
+      `The sidebar shows ${database}, and first is open on its Structure.`,
+    )
+    await dialog.getByRole('button', { name: 'Close' }).click()
+    await expect(page.getByLabel('Schema')).toHaveValue(database)
+    expect(await listed(page, database, 'first')).toBe(1)
+  })
+
+  test('offers a login that may make tables in its database alone the Table form, there', async ({
+    page,
+  }) => {
+    const name = `own_${run}`
+    tables.push(['shop', name])
+    await openAt(page, 'shop', 'Shop (tables)')
+    const dialog = await tableDialog(page, false)
+    await expect(dialog.getByRole('radio')).toHaveCount(0)
+    const database = dialog.getByRole('combobox', { name: 'Database' })
+    await expect(database).toHaveValue('shop')
+    // It sees depot, and may create nothing there.
+    await expect(database.locator('option[value="depot"]')).toBeDisabled()
+    await dialog.getByLabel('Name', { exact: true }).fill(name)
+    await dialog.getByRole('button', { name: 'Review' }).click()
+    // Not tagged production: the Review asks nothing more.
+    await expect(dialog.getByRole('heading', { name: 'Review' })).toBeVisible()
+    await dialog.getByRole('button', { name: 'Create', exact: true }).click()
+    await expect(dialog.getByRole('status')).toHaveText(
+      `The sidebar shows shop, and ${name} is open on its Structure.`,
+    )
+    expect(await listed(page, 'shop', name)).toBe(1)
+  })
+
+  test('chooses no database where the sidebar’s isn’t one the login may create in', async ({
+    page,
+  }) => {
+    await openAt(page, 'depot', 'Shop (tables)')
+    const dialog = await tableDialog(page, false)
+    await expect(dialog.getByRole('combobox', { name: 'Database' })).toHaveValue('')
+    await dialog.getByLabel('Name', { exact: true }).fill(`none_${run}`)
+    await expect(dialog.getByRole('button', { name: 'Review' })).toBeDisabled()
+    await dialog.getByRole('combobox', { name: 'Database' }).selectOption('shop')
+    await expect(dialog.getByRole('button', { name: 'Review' })).toBeEnabled()
+  })
+
+  test('brings the form back as it was when CREATE TABLE is refused: nothing was made', async ({
+    page,
+  }) => {
+    const name = `due_${run}`
+    tables.push(['depot', name])
+    await openAt(page, 'depot')
+    const dialog = await tableDialog(page)
+    await dialog.getByLabel('Name', { exact: true }).fill(name)
+    await dialog.getByRole('button', { name: 'Add a column' }).click()
+    const due = dialog.getByRole('group', { name: 'Column 2' })
+    await due.getByLabel('Column name').fill('due')
+    await due.getByLabel('Type').selectOption('DATE')
+    await due.getByLabel('Default', { exact: true }).selectOption('value')
+    // A month that is none: the tool takes a date as text, and the server checks it.
+    await due.getByLabel('Default value').fill('2024-13-45')
+    await dialog.getByRole('button', { name: 'Review' }).click()
+    await expect(dialog.getByRole('heading', { name: 'Create on production?' })).toBeVisible()
+    await expect(dialog.getByRole('alert')).toHaveCount(0)
+    await dialog.getByRole('button', { name: 'Create', exact: true }).click()
+
+    const refused = dialog.getByRole('alert')
+    await expect(refused).toHaveText(
+      "CREATE TABLE was refused: ERROR 1067 (42000): Invalid default value for 'due'",
+    )
+    await expect(dialog.getByRole('heading', { name: 'New table' })).toBeVisible()
+    await expect(dialog.getByLabel('Name', { exact: true })).toHaveValue(name)
+    await expect(dialog.getByRole('group', { name: /^Column \d/ })).toHaveCount(2)
+    await expect(due.getByLabel('Column name')).toHaveValue('due')
+    await expect(due.getByLabel('Type')).toHaveValue('DATE')
+    await expect(due.getByLabel('Default value')).toHaveValue('2024-13-45')
+    // At the top, where it is seen before the columns.
+    const top = (locator: Locator) => locator.evaluate((e) => e.getBoundingClientRect().top)
+    expect(await top(refused)).toBeLessThan(await top(dialog.getByLabel('Name', { exact: true })))
+    expect(await listed(page, 'depot', name)).toBe(0)
+
+    await due.getByLabel('Default value').fill('2024-12-25')
+    await dialog.getByRole('button', { name: 'Review' }).click()
+    await expect(dialog.getByRole('alert')).toHaveCount(0)
+    await dialog.getByRole('button', { name: 'Create', exact: true }).click()
+    await expect(dialog.getByRole('status')).toHaveText(
+      `The sidebar shows depot, and ${name} is open on its Structure.`,
+    )
+    await dialog.getByRole('button', { name: 'Close' }).click()
+    await expect(page.getByRole('tab', { name: new RegExp(name) })).toBeVisible()
+    await expect(page.getByRole('button', { name: 'Structure' })).toHaveAttribute(
+      'aria-pressed',
+      'true',
+    )
+    expect(await listed(page, 'depot', name)).toBe(1)
+  })
+
+  test('brings the form back when the table’s statement was never sent: nothing was made', async ({
+    page,
+  }) => {
+    const name = `unsent_${run}`
+    // The run's connection went before the statement could be sent: the server answers so.
+    await page.route('**/api/create', async (route) => {
+      const body = JSON.parse(route.request().postData() ?? '{}')
+      if (!body.plan) return route.continue()
+      const shown = (await (
+        await page.request.post('/api/create', {
+          headers: { 'x-db-admin': '1' },
+          data: { ...body, plan: undefined, dryRun: true },
+        })
+      ).json()) as { statements: string[] }
+      await route.fulfill({
+        json: { outcomes: [{ statement: shown.statements[0], state: 'not-run' }] },
+      })
+    })
+    await openAt(page, 'depot')
+    const dialog = await tableDialog(page)
+    await dialog.getByLabel('Name', { exact: true }).fill(name)
+    await dialog.getByRole('button', { name: 'Review' }).click()
+    await dialog.getByRole('button', { name: 'Create', exact: true }).click()
+    await expect(dialog.getByRole('alert')).toHaveText(
+      'CREATE TABLE wasn’t sent: its connection went before it, so nothing was made.',
+    )
+    await expect(dialog.getByRole('heading', { name: 'New table' })).toBeVisible()
+    await expect(dialog.getByLabel('Name', { exact: true })).toHaveValue(name)
+    expect(await listed(page, 'depot', name)).toBe(0)
+  })
+
+  test('shows the Review again with what changed when the plan no longer matches', async ({
+    page,
+  }) => {
+    const name = `changed_${run}`
+    tables.push(['depot', name])
+    // The first run carries a plan the server no longer builds: it answers 409, and runs nothing.
+    let stale = true
+    await page.route('**/api/create', async (route) => {
+      const body = JSON.parse(route.request().postData() ?? '{}')
+      if (!body.plan || !stale) return route.continue()
+      stale = false
+      await route.continue({ postData: JSON.stringify({ ...body, plan: '0'.repeat(64) }) })
+    })
+    const sent = creates(page)
+    await openAt(page, 'depot')
+    const dialog = await tableDialog(page)
+    await dialog.getByLabel('Name', { exact: true }).fill(name)
+    await dialog.getByRole('button', { name: 'Review' }).click()
+    await dialog.getByRole('button', { name: 'Create', exact: true }).click()
+    await expect(dialog.getByRole('status')).toHaveText(
+      'The server would run other statements than those shown before: these are what it runs now.',
+    )
+    await expect(dialog.getByRole('heading', { name: 'Create on production?' })).toBeVisible()
+    await expect(dialog.getByRole('region', { name: 'Statements' })).toContainText(
+      `CREATE TABLE \`depot\`.\`${name}\` (`,
+    )
+    expect(await listed(page, 'depot', name)).toBe(0)
+    // A run, a dry run asked again, and the run of what it showed.
+    expect(sent.map((body) => JSON.parse(body).dryRun ?? false)).toEqual([true, false, true])
+    await dialog.getByRole('button', { name: 'Create', exact: true }).click()
+    await expect(dialog.getByRole('status')).toHaveText(
+      `The sidebar shows depot, and ${name} is open on its Structure.`,
+    )
+    expect(await listed(page, 'depot', name)).toBe(1)
+  })
+
+  test('says the table may have been made when the run’s answer is lost, and reads the sidebar again', async ({
+    page,
+  }) => {
+    const name = `lost_${run}`
+    tables.push(['depot', name])
+    // The run reaches the server, which makes the table; what it answered never arrives.
+    await page.route('**/api/create', async (route) => {
+      if (!JSON.parse(route.request().postData() ?? '{}').plan) return route.continue()
+      await route.fetch()
+      await route.abort('connectionreset')
+    })
+    await openAt(page, 'depot')
+    const dialog = await tableDialog(page)
+    await dialog.getByLabel('Name', { exact: true }).fill(name)
+    await dialog.getByRole('button', { name: 'Review' }).click()
+    await dialog.getByRole('button', { name: 'Create', exact: true }).click()
+    await expect(dialog.getByRole('heading', { name: 'Done' })).toBeVisible()
+    await expect(dialog.getByRole('status')).toHaveText(
+      'The answer was lost: the table may have been made. The sidebar was read again.',
+    )
+    await expect(dialog.getByRole('list', { name: 'Statements run' })).toContainText(
+      `CREATE TABLE \`depot\`.\`${name}\` (`,
+    )
+    await expect(dialog.getByRole('list', { name: 'Statements run' })).toContainText('In doubt')
+    await expect(dialog.getByRole('button', { name: /^Create/ })).toHaveCount(0)
+    await dialog.getByRole('button', { name: 'Close' }).click()
+    // The server made it, and the sidebar, read again, lists it; nothing opened.
+    await expect(page.getByLabel('Schema')).toHaveValue('depot')
+    await expect(page.getByRole('button', { name: new RegExp(`^${name}`) })).toBeVisible()
+    await expect(page.getByRole('tab', { name: new RegExp(name) })).toHaveCount(0)
+    expect(await listed(page, 'depot', name)).toBe(1)
+  })
+
+  test('takes no NULL with AUTO_INCREMENT, and says so at the column', async ({ page }) => {
+    await openAt(page, 'depot')
+    const dialog = await tableDialog(page)
+    const id = dialog.getByRole('group', { name: 'Column 1' })
+    const why = 'AUTO_INCREMENT takes no NULL: the server would make it NOT NULL unsaid.'
+    await expect(id.getByLabel('Null')).toBeDisabled()
+    await expect(id.getByLabel('Null')).toHaveAccessibleDescription(why)
+    await id.getByLabel('Auto-increment').uncheck()
+    await expect(id.getByLabel('Null')).toBeEnabled()
+    await id.getByLabel('Null').check()
+    await expect(id.getByLabel('Primary key')).not.toBeChecked()
+    await id.getByLabel('Default', { exact: true }).selectOption('null')
+    await id.getByLabel('Index').selectOption('index')
+    await id.getByLabel('Auto-increment').check()
+    await expect(id.getByLabel('Null')).not.toBeChecked()
+    await expect(id.getByLabel('Null')).toBeDisabled()
+    await expect(id.getByLabel('Null')).toHaveAccessibleDescription(why)
+    // NULL is no default of a column that takes none.
+    const fallback = id.getByLabel('Default', { exact: true })
+    await expect(fallback).toHaveValue('none')
+    await expect(fallback.locator('option[value="null"]')).toBeDisabled()
+    await dialog.getByLabel('Name', { exact: true }).fill(`counted_${run}`)
+    await dialog.getByRole('button', { name: 'Review' }).click()
+    await expect(dialog.getByRole('region', { name: 'Statements' })).toContainText(
+      '`id` BIGINT UNSIGNED NOT NULL AUTO_INCREMENT,',
+    )
+  })
+
+  test('takes no primary key, as no index, on a TEXT column, and says why at the column', async ({
+    page,
+  }) => {
+    await openAt(page, 'depot')
+    const dialog = await tableDialog(page)
+    const id = dialog.getByRole('group', { name: 'Column 1' })
+    const primary = id.getByLabel('Primary key')
+    const index = id.getByLabel('Index')
+    await expect(primary).toBeChecked()
+    await id.getByLabel('Type').selectOption('TEXT')
+    const why =
+      'TEXT takes no index here, nor a place in the primary key: MySQL refuses it, and MariaDB indexes a part of it or a hash, unsaid.'
+    await expect(primary).not.toBeChecked()
+    await expect(primary).toBeDisabled()
+    await expect(primary).toHaveAccessibleDescription(why)
+    await expect(index).toBeDisabled()
+    await expect(index).toHaveAccessibleDescription(why)
+    await dialog.getByLabel('Name', { exact: true }).fill(`notes_${run}`)
+    await dialog.getByRole('button', { name: 'Review' }).click()
+    await expect(dialog.getByRole('alert')).toHaveCount(0)
+    await expect(dialog.getByRole('region', { name: 'Statements' })).toHaveText(
+      `CREATE TABLE \`depot\`.\`notes_${run}\` (\n  \`id\` TEXT NOT NULL\n);`,
+    )
+    await dialog.getByRole('button', { name: 'Back' }).click()
+    // Back to a type an index takes, and a VARCHAR too long for one.
+    await id.getByLabel('Type').selectOption('VARCHAR')
+    await expect(primary).toBeEnabled()
+    await primary.check()
+    await id.getByLabel('Length').fill('1000')
+    await expect(primary).not.toBeChecked()
+    await expect(primary).toHaveAccessibleDescription(
+      'A VARCHAR over 768 characters takes no index here, nor a place in the primary key: MySQL refuses it, and MariaDB indexes a part of it or a hash, unsaid.',
+    )
+  })
+
+  test('holds a VARCHAR to what its database’s character set holds in a column, and says so there', async ({
+    page,
+  }) => {
+    await openAt(page, 'depot')
+    const dialog = await tableDialog(page)
+    await dialog.getByLabel('Name', { exact: true }).fill(`long_${run}`)
+    await dialog.getByRole('button', { name: 'Add a column' }).click()
+    const body = dialog.getByRole('group', { name: 'Column 2' })
+    await body.getByLabel('Column name').fill('body')
+    const length = body.getByLabel('Length')
+    await length.fill('20000')
+    await expect(length).toHaveAttribute('aria-invalid', 'true')
+    await expect(length).toHaveAccessibleDescription(
+      'In utf8mb4, this database’s character set, a VARCHAR holds 16383 characters at most: 4 bytes each.',
+    )
+    await expect(dialog.getByRole('button', { name: 'Review' })).toBeDisabled()
+    await length.fill('16000')
+    await expect(length).toHaveAttribute('aria-invalid', 'false')
+    await expect(dialog.getByRole('button', { name: 'Review' })).toBeEnabled()
+  })
+
+  test('keeps the focus in the form when a column is removed, and Escape still closes it', async ({
+    page,
+  }) => {
+    await openAt(page, 'depot')
+    const dialog = await tableDialog(page)
+    for (const name of ['a', 'b']) {
+      await dialog.getByRole('button', { name: 'Add a column' }).click()
+      await dialog
+        .getByRole('group', { name: /^Column \d/ })
+        .last()
+        .getByLabel('Column name')
+        .fill(name)
+    }
+    // The second row's Remove: the focus goes to the row now in its place, the next.
+    await dialog.getByRole('button', { name: 'Remove column 2' }).focus()
+    await page.keyboard.press('Enter')
+    const second = dialog.getByRole('group', { name: 'Column 2' }).getByLabel('Column name')
+    await expect(second).toHaveValue('b')
+    await expect(second).toBeFocused()
+    // The last row's: there is no next, and the focus goes to the one before.
+    await dialog.getByRole('button', { name: 'Remove column 2' }).focus()
+    await page.keyboard.press('Enter')
+    const first = dialog.getByRole('group', { name: 'Column 1' }).getByLabel('Column name')
+    await expect(first).toHaveValue('id')
+    await expect(first).toBeFocused()
+    await page.keyboard.press('Escape')
+    await expect(dialog).toHaveCount(0)
+  })
+
+  test('moves through what to make with the arrow keys; the Name takes the focus when the dialog opens', async ({
+    page,
+  }) => {
+    await openAt(page, 'depot')
+    await page.getByRole('button', { name: 'New', exact: true }).click()
+    const dialog = page.getByRole('dialog', { name: 'New' })
+    await expect(dialog.getByRole('heading', { name: 'New database' })).toBeVisible()
+    await expect(dialog.getByLabel('Name', { exact: true })).toBeFocused()
+    await dialog.getByRole('radio', { name: 'Database' }).focus()
+    await page.keyboard.press('ArrowRight')
+    await expect(dialog.getByRole('radio', { name: 'User' })).toBeChecked()
+    await expect(dialog.getByRole('heading', { name: 'New user' })).toBeVisible()
+    await expect(dialog.getByRole('radio', { name: 'User' })).toBeFocused()
+    await page.keyboard.press('ArrowRight')
+    await expect(dialog.getByRole('radio', { name: 'Table' })).toBeChecked()
+    await expect(dialog.getByRole('heading', { name: 'New table' })).toBeVisible()
+    await expect(dialog.getByRole('radio', { name: 'Table' })).toBeFocused()
+  })
+
+  test('moves a column up or down, the focus with it: the primary key is in the columns’ order', async ({
+    page,
+  }) => {
+    const name = `moved_${run}`
+    tables.push(['depot', name])
+    await openAt(page, 'depot')
+    const dialog = await tableDialog(page)
+    await dialog.getByLabel('Name', { exact: true }).fill(name)
+    const id = dialog.getByRole('group', { name: 'Column 1' })
+    // An AUTO_INCREMENT comes first in a key: id is a plain number here.
+    await id.getByLabel('Auto-increment').uncheck()
+    await dialog.getByRole('button', { name: 'Add a column' }).click()
+    const shop = dialog.getByRole('group', { name: 'Column 2' })
+    await shop.getByLabel('Column name').fill('shop')
+    await shop.getByLabel('Type').selectOption('INT')
+    await shop.getByLabel('Primary key').check()
+    // At the ends, nothing to move to.
+    await expect(dialog.getByRole('button', { name: 'Move column 1 (id) up' })).toBeDisabled()
+    await expect(dialog.getByRole('button', { name: 'Move column 2 (shop) down' })).toBeDisabled()
+    await dialog.getByRole('button', { name: 'Move column 2 (shop) up' }).focus()
+    await page.keyboard.press('Enter')
+    await expect(
+      dialog.getByRole('group', { name: 'Column 1' }).getByLabel('Column name'),
+    ).toHaveValue('shop')
+    // The focus moved with the row, to its button, now at the top.
+    const moved = dialog.getByRole('button', { name: 'Move column 1 (shop) up' })
+    await expect(moved).toBeFocused()
+    await expect(moved).toBeDisabled()
+    await dialog.getByRole('button', { name: 'Review' }).click()
+    await expect(dialog.getByRole('region', { name: 'Statements' })).toHaveText(
+      [
+        `CREATE TABLE \`depot\`.\`${name}\` (`,
+        '  `shop` INT NOT NULL,',
+        '  `id` BIGINT UNSIGNED NOT NULL,',
+        '  PRIMARY KEY (`shop`, `id`)',
+        ');',
+      ].join('\n'),
+    )
+    await dialog.getByRole('button', { name: 'Create', exact: true }).click()
+    await expect(dialog.getByRole('heading', { name: 'Done' })).toBeVisible()
+    expect(
+      await query(
+        page,
+        `SELECT COLUMN_NAME FROM information_schema.STATISTICS WHERE TABLE_SCHEMA = 'depot' AND TABLE_NAME = '${name}' AND INDEX_NAME = 'PRIMARY' ORDER BY SEQ_IN_INDEX`,
+      ),
+    ).toEqual([['shop'], ['id']])
+  })
+})
+
+test('greys a new database of a user’s name for a login that may make users and no database', async ({
+  page,
+}) => {
+  await signIn(page)
+  await page.getByRole('button', { name: 'Users only', exact: true }).click()
+  await expect(page.getByLabel('Connection', { exact: true })).toContainText(/MariaDB 11\.4/)
+  await page.getByRole('button', { name: 'New', exact: true }).click()
+  const dialog = page.getByRole('dialog', { name: 'New' })
+  // Users alone: no choice of what to make.
+  await expect(dialog.getByRole('heading', { name: 'New user' })).toBeVisible()
+  const own = dialog.getByRole('radio', {
+    name: 'A new database of its name, with every privilege',
+  })
+  await expect(own).toBeDisabled()
+  await expect(own).toHaveAccessibleDescription(
+    'By its grants, the login may not create a database.',
+  )
+  await expect(dialog.getByRole('radio', { name: 'None' })).toBeChecked()
+})
+
 test('works the same on SQLite: browse, edit, commit and query', async ({ page }) => {
   await signIn(page)
   await page.getByRole('button', { name: 'Notes', exact: true }).click()
@@ -730,14 +2219,6 @@ test.describe('importing an SQL file', () => {
   /** The dialog's buttons along its foot, in order. */
   const actions = (dialog: Locator) => dialog.locator('.dialog-actions').getByRole('button')
 
-  /** Whether leaving the page now would ask first. */
-  const warnsOnLeaving = (page: Page) =>
-    page.evaluate(() => {
-      const leaving = new Event('beforeunload', { cancelable: true })
-      window.dispatchEvent(leaving)
-      return leaving.defaultPrevented
-    })
-
   test('imports a small file through the dialog, and shows its rows in the grid', async ({
     page,
   }) => {
@@ -803,6 +2284,76 @@ INSERT INTO ${table} VALUES (4, 'plum');
     await expect(again.getByRole('region', { name: 'What the file holds' })).toContainText(
       `shop already holds 1 table the file makes or drops:${table} is there, and the file makes it: that CREATE fails unless it says IF NOT EXISTS.`,
     )
+  })
+
+  test('shows the database a file went into once it is done; one chosen after a refresh that failed stays', async ({
+    page,
+  }) => {
+    const into = `into_${run}`
+    await openShop(page)
+    const query = (sql: string) =>
+      page.request.post('/api/query', {
+        headers: { 'x-db-admin': '1' },
+        data: { connection: 'shop', sql },
+      })
+    const schema = page.getByLabel('Schema')
+    /** Refreshes, and waits until the list read again holds `made`, a database made just before. */
+    const refreshed = async (made: string) => {
+      expect((await query(`CREATE DATABASE ${made}`)).ok()).toBe(true)
+      await page.getByRole('button', { name: 'Refresh' }).click()
+      await expect(schema.getByRole('option', { name: made, exact: true })).toBeAttached()
+    }
+    const importInto = async (table: string) => {
+      const dialog = await importDialog(page)
+      await dialog.getByLabel('Database to import into').selectOption(into)
+      await dialog
+        .getByLabel('SQL file')
+        .setInputFiles(sqlFile('into.sql', `CREATE TABLE ${table} (id INT);\n`))
+      await dialog.getByRole('button', { name: 'Check file' }).click()
+      await dialog.getByLabel('Database name, to confirm').fill(into)
+      await dialog.getByRole('button', { name: 'Import', exact: true }).click()
+      await page
+        .getByRole('alertdialog', { name: 'Import into production?' })
+        .getByRole('button', { name: 'Import' })
+        .click()
+      await expect(dialog.getByRole('status').filter({ hasText: 'Imported' })).toBeVisible()
+      await dialog.getByRole('button', { name: 'Close' }).click()
+      await expect(dialog).toHaveCount(0)
+    }
+    const made = [into, `mark1_${run}`, `mark2_${run}`]
+    try {
+      await refreshed(into)
+      await expect(schema).toHaveValue('shop')
+
+      // The sidebar showed shop: it goes where the file went, empty before.
+      await importInto(`first_${run}`)
+      await expect(schema).toHaveValue(into)
+      await expect(page.getByRole('list', { name: 'Items' })).toContainText(`first_${run}`)
+
+      // The table list can't be read after the next one. depot is chosen then, and a later
+      // refresh leaves it there: the import's database no longer stands in for a choice made since.
+      await schema.selectOption('shop')
+      await page.route('**/api/tables?*', (route) => route.abort())
+      await importInto(`second_${run}`)
+      await expect(page.getByRole('alert')).toBeVisible()
+      await page.unroute('**/api/tables?*')
+      await schema.selectOption('depot')
+      await refreshed(`mark1_${run}`)
+      await expect(schema).toHaveValue('depot')
+
+      // With no choice made since, the next refresh that works shows where the file went.
+      await page.route('**/api/tables?*', (route) => route.abort())
+      await importInto(`third_${run}`)
+      await expect(page.getByRole('alert')).toBeVisible()
+      await page.unroute('**/api/tables?*')
+      await refreshed(`mark2_${run}`)
+      await expect(schema).toHaveValue(into)
+    } finally {
+      await page.unroute('**/api/tables?*')
+      for (const name of made) {
+        expect((await query(`DROP DATABASE IF EXISTS ${name}`)).ok()).toBe(true)
+      }
+    }
   })
 
   // A batch's answer that came to its end is a request that completed: the app never cuts one.

@@ -19,6 +19,7 @@ import {
 import { ConfirmDialog } from '../ui/Dialog.tsx'
 import { download, ExportMenu } from '../ui/ExportMenu.tsx'
 import { Icon } from '../ui/icons.tsx'
+import type { TableView } from '../tabs.ts'
 import { useWorkspace } from './context.ts'
 import { DataGrid, type Cell, type Sort } from './DataGrid.tsx'
 import { FilterBar, newFilter, toFilters, type DraftFilter } from './FilterBar.tsx'
@@ -31,12 +32,14 @@ interface Props {
   table: string
   summary: TableSummary | undefined
   active: boolean
+  /** What it shows, which its tab keeps: a table made in New opens on its structure. */
+  view: TableView
+  onView(view: TableView): void
 }
 
 /** A table's tab: its rows a page at a time, filtered and sorted, or its structure. */
-export function TableTab({ schema, table, summary, active }: Props) {
+export function TableTab({ schema, table, summary, active, view, onView: setView }: Props) {
   const { api, connection, log, showRow, refreshKey, filterKey } = useWorkspace()
-  const [view, setView] = useState<'data' | 'structure'>('data')
   const [detail, setDetail] = useState<TableDetail | null>(null)
   const [result, setResult] = useState<ResultSet | null>(null)
   const [error, setError] = useState<ApiError | null>(null)
@@ -121,7 +124,7 @@ export function TableTab({ schema, table, summary, active }: Props) {
     setView('data')
     setDrafts((d) => d ?? [newFilter(detail?.columns[0]?.name ?? '')])
     setFocusFilters((n) => n + 1)
-  }, [active, filterKey, detail])
+  }, [active, filterKey, detail, setView])
 
   const loaded = result?.rows ?? []
   const gridColumns = result?.columns ?? detail?.columns ?? []

@@ -25,11 +25,12 @@ Measured on a site built from npm with OTW CMS 1.11, once without the plugin and
 | Time per request            | 3.1 to 5.3 ms      | 3.1 to 5.3 ms   | Within 0.1 ms either way: not measurable |
 | The server's memory, unused | 47.9 MB            | 48.4 MB         | 0.5 MB                                   |
 
-The Database screen itself downloads 104 KB the first time (the app's script, 99 KB compressed, and
-its stylesheet, 4 KB), the SQL editor's 131 KB when the first editor opens, and the Import SQL
-dialog's 29 KB when that first opens; browsers keep all three a year. The server loads the tool on
-the first request to it, and holds about 4 MB for it from then on; the code that imports loads
-with the first import.
+The Database screen itself downloads 105 KB the first time (the app's script, 100 KB compressed,
+and its stylesheet, 5 KB), the SQL editor's 131 KB when the first editor opens, the Import SQL
+dialog's 29 KB and the New dialog's 9.9 KB when each first opens; browsers keep them all a year.
+The server loads the tool on the first request to it, and holds about 4 MB for it from then on;
+the code that imports loads with the first import, and the code that makes databases, users and
+tables with the first request about one.
 
 ## Importing SQL
 

@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useMemo, useReducer, useRef, useState } from 'react'
 import { storageScope } from '../address.ts'
+import type { CreateOptions } from '@otwdesign/db-core'
 import type { Api, ApiError, Connection, ServerInfo, TableSummary } from '../api.ts'
 import { loadHistory } from '../history.ts'
 import { loadTabs, saveTabs, tabsReducer } from '../tabs.ts'
@@ -11,6 +12,7 @@ import {
   type Workspace as WorkspaceValue,
 } from './context.ts'
 import { BackupDialog } from './BackupDialog.tsx'
+import { CreateOnDemand } from './CreateOnDemand.tsx'
 import { DatabasePicker } from './DatabasePicker.tsx'
 import { ImportOnDemand } from './ImportOnDemand.tsx'
 import { ConsolePanel, RowPanel, TabBar, ToolButton } from './Panels.tsx'
@@ -19,26 +21,59 @@ import { QuickOpen } from './QuickOpen.tsx'
 import { Sidebar } from './Sidebar.tsx'
 import { TableTab } from './TableTab.tsx'
 
-/** The schema to show first: the connection's database, then public, then the first there is. */
-export function firstSchema(tables: readonly TableSummary[], database: string): string {
-  const schemas = new Set(tables.map((t) => t.schema))
-  if (database && schemas.has(database)) return database
-  if (schemas.has('public')) return 'public'
+/**
+ * The schemas to choose from: the server's list where it gives one (MySQL's databases, empty ones
+ * too), with those the tables name, once each, in order; else those the tables name.
+ */
+export function schemasOf(
+  tables: readonly TableSummary[],
+  listed: readonly string[] | undefined,
+): string[] {
+  const named = tables.map((t) => t.schema)
+  if (!listed) return [...new Set(named)]
+  return [...new Set([...listed, ...named])].sort()
+}
+
+/**
+ * The schema to show first. Where the server lists its schemas (MySQL): the connection's
+ * database, even empty, then the first that has a table, then the first there is, else none.
+ * Otherwise: the connection's database, then public, where psql's search path starts, then the
+ * first there is.
+ */
+export function firstSchema(
+  tables: readonly TableSummary[],
+  database: string,
+  listed?: readonly string[],
+): string {
+  const schemas = schemasOf(tables, listed)
+  if (database && schemas.includes(database)) return database
+  if (listed) return tables[0]?.schema ?? schemas[0] ?? ''
+  if (schemas.includes('public')) return 'public'
   return tables[0]?.schema ?? 'public'
 }
 
 /**
- * The schema the sidebar shows once the tables were read: the one it showed, while that still
- * has a table, else the first to show. A database that was empty had no schema of its own to
- * show, and has one once an import has made its first table.
+ * The schema the sidebar shows once the tables were read: one it was asked to show (`pending`,
+ * a database just made or imported into) as the server lists it, ignoring case as a server with
+ * `lower_case_table_names` may; else the one it showed while that is still there (with a table,
+ * where the server lists no schemas); else the first to show.
  */
 export function schemaShown(
   shown: string | null,
   tables: readonly TableSummary[],
   database: string,
+  listed?: readonly string[],
+  pending?: string | null,
 ): string {
-  if (shown !== null && tables.some((t) => t.schema === shown)) return shown
-  return firstSchema(tables, database)
+  const schemas = schemasOf(tables, listed)
+  if (pending) {
+    const asked =
+      schemas.find((s) => s === pending) ??
+      schemas.find((s) => s.toLowerCase() === pending.toLowerCase())
+    if (asked !== undefined) return asked
+  }
+  if (shown !== null && schemas.includes(shown)) return shown
+  return firstSchema(tables, database, listed)
 }
 
 const MAC = typeof navigator !== 'undefined' && /Mac|iPhone|iPad/.test(navigator.platform)
@@ -67,8 +102,12 @@ export function Workspace({
   const others = connection.capabilities?.databases === true
   const backups = connection.capabilities?.backup === true
   const imports = connection.capabilities?.import === true
+  // Asked only of a viewer who may write: a read viewer's New would be refused.
+  const creates = connection.capabilities?.create === true && connection.access === 'write'
   const [info, setInfo] = useState<ServerInfo | null>(null)
   const [tables, setTables] = useState<TableSummary[] | null>(null)
+  /** The schemas the server lists (MySQL's databases, empty ones too); undefined where it lists none. */
+  const [listed, setListed] = useState<string[] | undefined>(undefined)
   const [error, setError] = useState<ApiError | null>(null)
   const [schema, setSchema] = useState<string | null>(null)
   const [tabs, dispatch] = useReducer(tabsReducer, scope, loadTabs)
@@ -81,12 +120,22 @@ export function Workspace({
   const [picking, setPicking] = useState(false)
   const [backingUp, setBackingUp] = useState(false)
   const [importing, setImporting] = useState(false)
+  /** What the login may make, as create-options last said; null until it has, or where it can't. */
+  const [makes, setMakes] = useState<CreateOptions | null>(null)
+  const [creating, setCreating] = useState(false)
   const [refreshKey, setRefreshKey] = useState(0)
   const [filterKey, setFilterKey] = useState(0)
   const [history, setHistory] = useState(() => loadHistory(scope))
   const frame = useRef<HTMLDivElement>(null)
-  /** What had the focus when Import SQL was opened. */
-  const importOpener = useRef<HTMLElement | null>(null)
+  /**
+   * A schema to show once the tables are read again: a database just made, or imported into. It
+   * waits through a refresh that fails, for the next that works, unless one is chosen meanwhile.
+   */
+  const pendingSchema = useRef<string | null>(null)
+  /** What had the focus when Import SQL or New was opened. */
+  const dialogOpener = useRef<HTMLElement | null>(null)
+  /** A dialog of its own is over the workspace, which takes no keys meanwhile. */
+  const covered = importing || creating
 
   useEffect(() => {
     saveTabs(scope, tabs)
@@ -94,14 +143,16 @@ export function Workspace({
 
   useEffect(() => {
     let current = true
-    Promise.all([api.info(connection.name), api.tables(connection.name)]).then(
-      ([i, t]) => {
+    Promise.all([api.info(connection.name), api.catalog(connection.name)]).then(
+      ([i, { tables: t, schemas }]) => {
         if (!current) return
+        const pending = pendingSchema.current
+        pendingSchema.current = null
         setInfo(i)
         setTables(t)
+        setListed(schemas)
         setError(null)
-        // The database connected to (MySQL), else public, where psql's search path starts.
-        setSchema((s) => schemaShown(s, t, i.database))
+        setSchema((s) => schemaShown(s, t, i.database, schemas, pending))
       },
       (e: unknown) => current && setError(e as ApiError),
     )
@@ -110,21 +161,35 @@ export function Workspace({
     }
   }, [api, connection.name, refreshKey])
 
-  const openImport = () => {
+  useEffect(() => {
+    if (!creates) return
+    let current = true
+    // On open and at each Refresh: grants change, and a database made elsewhere changes nothing.
+    api.createOptions(connection.name).then(
+      (answer) => current && setMakes(answer),
+      () => current && setMakes(null),
+    )
+    return () => {
+      current = false
+    }
+  }, [api, connection.name, creates, refreshKey])
+
+  /** Opens a dialog that covers the workspace, the focus to go back where it was after. */
+  const cover = (open: (shown: boolean) => void) => {
     // In a shadow root the document's active element is the host: ask the root itself.
     const root = (frame.current?.getRootNode() ?? document) as Document | ShadowRoot
-    importOpener.current = root.activeElement as HTMLElement | null
-    setImporting(true)
+    dialogOpener.current = root.activeElement as HTMLElement | null
+    open(true)
   }
 
   useEffect(() => {
-    // The workspace takes no focus while the import dialog is over it (`inert`, below), so what
-    // the dialog shows first can't hand the focus back through it to what it shows next. It
-    // goes back from here, once the workspace takes it again.
-    if (importing) return
-    importOpener.current?.focus()
-    importOpener.current = null
-  }, [importing])
+    // The workspace takes no focus while a dialog is over it (`inert`, below), so what the
+    // dialog shows first can't hand the focus back through it to what it shows next. It goes
+    // back from here, once the workspace takes it again.
+    if (covered) return
+    dialogOpener.current?.focus()
+    dialogOpener.current = null
+  }, [covered])
 
   const log = useCallback(
     (entry: Omit<LogEntry, 'at'>) =>
@@ -136,7 +201,8 @@ export function Workspace({
   useEffect(() => {
     function onKey(event: KeyboardEvent) {
       // An import can't be left by a shortcut: opening another database would end it unseen.
-      if (event.defaultPrevented || importing) return
+      // Nor can New, whose statements may be running.
+      if (event.defaultPrevented || covered) return
       const mod = MAC ? event.metaKey : event.ctrlKey
       const key = event.key.toLowerCase()
       const handled = (() => {
@@ -157,7 +223,7 @@ export function Workspace({
     }
     window.addEventListener('keydown', onKey)
     return () => window.removeEventListener('keydown', onKey)
-  }, [activeTab, others, importing])
+  }, [activeTab, others, covered])
 
   const value = useMemo<WorkspaceValue>(
     () => ({ api, connection, scope, log, showRow: setRow, refreshKey, filterKey }),
@@ -178,14 +244,20 @@ export function Workspace({
     activeTab?.kind === 'table' ? { schema: activeTab.schema, table: activeTab.table } : null
   // The database asked for until the server names it, which it does even when it can't open it.
   const shownDatabase = info?.database ?? database
+  // Offered where the grants allow a database, a user or a table, and where they couldn't be
+  // read, to say why not.
+  const offersNew =
+    makes !== null &&
+    (makes.may.database || makes.may.user || makes.may.table || makes.unreadable !== undefined)
 
   return (
     <WorkspaceContext.Provider value={value}>
       {/*
-        Nothing behind the import dialog is reached while it is open, by Tab or from the browser's
-        own bar: Connections there takes the workspace away, and an open import with it.
+        Nothing behind the import or the New dialog is reached while it is open, by Tab or from
+        the browser's own bar: Connections there takes the workspace away, and an open import
+        or a create that runs with it.
       */}
-      <div ref={frame} className="workspace" inert={importing}>
+      <div ref={frame} className="workspace" inert={covered}>
         <header className="toolbar">
           <div className="toolbar-group">
             <ToolButton
@@ -240,7 +312,10 @@ export function Workspace({
                 onClick={() => setBackingUp(true)}
               />
             )}
-            {imports && <ToolButton icon="import" label="Import SQL" onClick={openImport} />}
+            {offersNew && <ToolButton icon="plus" label="New" onClick={() => cover(setCreating)} />}
+            {imports && (
+              <ToolButton icon="import" label="Import SQL" onClick={() => cover(setImporting)} />
+            )}
             <ToolButton
               icon="sql"
               label="New SQL editor"
@@ -265,8 +340,14 @@ export function Workspace({
           {sidebar ? (
             <Sidebar
               tables={tables}
+              schemas={tables ? schemasOf(tables, listed) : []}
               schema={schema ?? 'public'}
-              onSchema={setSchema}
+              onSchema={(chosen) => {
+                // A choice made since an import wins over the database it went into, which a
+                // refresh that failed left waiting.
+                pendingSchema.current = null
+                setSchema(chosen)
+              }}
               current={current}
               onOpen={(t) => dispatch({ type: 'open-table', schema: t.schema, table: t.name })}
               history={history}
@@ -310,6 +391,8 @@ export function Workspace({
                   table={tab.table}
                   summary={summaries.get(`${tab.schema}.${tab.table}`)}
                   active={tab.id === tabs.active}
+                  view={tab.view ?? 'data'}
+                  onView={(view) => dispatch({ type: 'view', id: tab.id, view })}
                 />
               ) : (
                 <QueryTab
@@ -357,10 +440,27 @@ export function Workspace({
           database={shownDatabase}
           onClose={() => setImporting(false)}
           onImported={(imported) => {
-            // Shown where the file went, while it has a table: an empty database showed another.
-            setSchema(imported)
+            // Shown where the file went, as the server lists it once the tables are read again.
+            pendingSchema.current = imported
             setRefreshKey((n) => n + 1)
           }}
+        />
+      )}
+      {creating && (
+        <CreateOnDemand
+          api={api}
+          connection={connection}
+          schema={schema}
+          onClose={() => setCreating(false)}
+          onCreated={(made) => {
+            // Shown as the server lists it once the tables are read again: empty, but there.
+            pendingSchema.current = made
+            setRefreshKey((n) => n + 1)
+          }}
+          onTable={(made, table) =>
+            dispatch({ type: 'open-table', schema: made, table, view: 'structure' })
+          }
+          onEditor={(sql) => dispatch({ type: 'new-query', sql })}
         />
       )}
       {quickOpen && tables && (

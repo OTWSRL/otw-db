@@ -201,8 +201,11 @@ test('says under the editor how many statements it holds; Go runs them all, what
   await editor.click()
   await page.keyboard.insertText('SELECT 1 AS one;\nSELECT 2 AS two;\nSELECT 3 AS three')
   await expect(bar).toContainText('3 statements')
-  // The first line selected, the cursor on it: Go runs every statement all the same.
-  await page.keyboard.press(`${MOD}+ArrowUp`)
+  // The first line selected, the cursor on it: Go runs every statement all the same. A line is
+  // reached by a click: no key moves to the top on both a Mac and the others alike.
+  const lines = editor.locator('.cm-line')
+  await lines.first().click()
+  await page.keyboard.press('Home')
   await page.keyboard.press('Shift+End')
   await bar.getByRole('button', { name: 'Go', exact: true }).click()
   await expect(page.getByRole('tab', { name: /^\d/ })).toHaveText([
@@ -217,9 +220,7 @@ test('says under the editor how many statements it holds; Go runs them all, what
   await expect(cell(page, 'Result', 1, 1)).toHaveText('3')
   await expect(page.getByText(/^3 of 3 ran · [\d,]+ ms$/)).toBeVisible()
   // Run statement runs the one at the cursor: the second line's.
-  await editor.click()
-  await page.keyboard.press(`${MOD}+ArrowUp`)
-  await page.keyboard.press('ArrowDown')
+  await lines.nth(1).click()
   await bar.getByRole('button', { name: 'Run statement' }).click()
   await expect(page.getByRole('tab', { name: /^\d/ })).toHaveCount(0)
   await expect(cell(page, 'Result', 1, 1)).toHaveText('2')

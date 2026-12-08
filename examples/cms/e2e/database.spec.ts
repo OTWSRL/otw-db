@@ -72,7 +72,8 @@ test('asks nothing of the plugin on the admin’s other screens', async ({ page 
 })
 
 // The editor is CodeMirror, more than half of the app's script: opening Database to browse
-// doesn't download it.
+// doesn't download it. The splitter that cuts MySQL's statements comes with it, in a small file
+// of its own, as the Import SQL dialog uses it too.
 test('fetches the SQL editor’s code when the first editor opens, and not before', async ({
   page,
 }) => {
@@ -89,8 +90,11 @@ test('fetches the SQL editor’s code when the first editor opens, and not befor
   expect(scripts).toHaveLength(1)
   await app(page).getByRole('button', { name: 'New SQL editor' }).click()
   await expect(app(page).locator('.tab-body:not([hidden]) .cm-content')).toBeVisible()
-  expect(scripts).toHaveLength(2)
-  expect(scripts[1]).toMatch(/^\/api\/p\/db\/assets\/Editor-[\w-]+\.js$/)
+  expect(scripts).toHaveLength(3)
+  expect(scripts.slice(1).sort()).toEqual([
+    expect.stringMatching(/^\/api\/p\/db\/assets\/Editor-[\w-]+\.js$/),
+    expect.stringMatching(/^\/api\/p\/db\/assets\/lex-[\w-]+\.js$/),
+  ])
 })
 
 test('runs SQL on it, with the warning in view, and read-only', async ({ page }) => {

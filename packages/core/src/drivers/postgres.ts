@@ -1,6 +1,15 @@
 import type CursorClass from 'pg-cursor'
 import { connect } from 'node:net'
-import type { FieldDef, Pool, PoolClient, PoolConfig, QueryArrayConfig } from 'pg'
+import type {
+  Client,
+  ClientBase,
+  ClientConfig,
+  FieldDef,
+  Pool,
+  PoolClient,
+  PoolConfig,
+  QueryArrayConfig,
+} from 'pg'
 import { ConnectionError, DbAdminError, QueryError } from '../errors.ts'
 import { refuseBeyondReadingPostgres } from './read-only.ts'
 import {
@@ -42,6 +51,8 @@ import type {
   QueryResult,
   ResultSet,
   RowsRequest,
+  ScriptAnswer,
+  ScriptSession,
   ServerInfo,
   Session,
   TableDetail,
@@ -64,6 +75,7 @@ const CANCELED = '57014'
 
 interface Modules {
   Pool: typeof Pool
+  Client: typeof Client
   Cursor: typeof CursorClass
 }
 
@@ -128,13 +140,19 @@ async function load(modules: PostgresModules, failure: string): Promise<Modules>
     throw new DbAdminError(`${failure}: ${(error as Error).message}`, 500, 'driver-missing')
   }
   // A CommonJS package's import has its export as the default, and pg's ESM entry names Pool too.
-  const exports = pg as { Pool?: typeof Pool; default?: { Pool?: typeof Pool } }
+  type Exports = { Pool?: typeof Pool; Client?: typeof Client }
+  const exports = pg as Exports & { default?: Exports }
   const PoolClass = exports.Pool ?? exports.default?.Pool
+  const ClientClass = exports.Client ?? exports.default?.Client
   const Cursor = (cursor as { default?: unknown } | undefined)?.default ?? cursor
-  if (typeof PoolClass !== 'function' || typeof Cursor !== 'function') {
+  if (
+    typeof PoolClass !== 'function' ||
+    typeof ClientClass !== 'function' ||
+    typeof Cursor !== 'function'
+  ) {
     throw new DbAdminError(`${failure}: they aren't pg's and pg-cursor's`, 500, 'driver-missing')
   }
-  return { Pool: PoolClass, Cursor: Cursor as typeof CursorClass }
+  return { Pool: PoolClass, Client: ClientClass, Cursor: Cursor as typeof CursorClass }
 }
 
 /** A placeholder host for a URL with none, as pg's own parser uses: `user@/db?host=/socket`. */
@@ -183,6 +201,8 @@ class PostgresDriver implements Driver {
   readonly sql = sqlDialect
   readonly pgUrl: string
   readonly #url: string
+  /** A connection's settings, the pool's and those a Go and its stops open of their own. */
+  readonly #client: ClientConfig
   readonly #config: PoolConfig
   readonly #modules: PostgresModules | undefined
   readonly #options: PostgresOptions
@@ -195,6 +215,8 @@ class PostgresDriver implements Driver {
   #closed = false
   /** The pool's clients that have their error listener: each comes back many times. */
   readonly #heard = new WeakSet<PoolClient>()
+  /** The SQL editor's Go runs whose connections are open: `close()` ends them. */
+  readonly #scripts = new Set<PostgresScript>()
 
   constructor(url: string, options: PostgresOptions) {
     this.#url = url
@@ -203,16 +225,15 @@ class PostgresDriver implements Driver {
     this.#modules = options.modules
     this.#connectTimeoutMs = options.connectTimeoutMs ?? CONNECT_TIMEOUT_MS
     this.#exportIdleMs = options.exportIdleMs ?? EXPORT_IDLE_MS
-    this.#config = {
+    this.#client = {
       connectionString: url,
-      max: POOL_SIZE,
-      idleTimeoutMillis: 10_000,
       // Without it a request waits for good behind three connections that are held: exports
       // nobody reads, a backup under way.
       connectionTimeoutMillis: this.#connectTimeoutMs,
       application_name: 'otw-db',
       types: AS_TEXT,
     }
+    this.#config = { ...this.#client, max: POOL_SIZE, idleTimeoutMillis: 10_000 }
   }
 
   #open(): Promise<{ pool: Pool; modules: Modules }> {
@@ -627,14 +648,398 @@ class PostgresDriver implements Driver {
     }
   }
 
+  /**
+   * A connection of its own for one Go of the SQL editor, opened with the pool's settings and never
+   * one of the pool's three: a Go holds it for up to its time limit, and three at once would leave
+   * no other request a connection. What the statements set (SET, SET ROLE, temporary tables,
+   * session locks) ends with it. Each statement runs as it would in psql, in a transaction of its
+   * own unless one is open, through pg-cursor, so the extended protocol takes one statement a
+   * query whatever the text holds. The session's own statement_timeout is a backstop past the
+   * limit `query()` keeps itself: a Go's SET can change it, and `query()` doesn't count on it.
+   */
+  async script({ timeoutMs }: { maxRows: number; timeoutMs: number }): Promise<ScriptSession> {
+    const modules = await this.#loaded()
+    const client = await this.#own(modules)
+    let backend: Backend | null
+    try {
+      await client.query(`SET statement_timeout = ${whole(timeoutMs) + CANCEL_GRACE_MS}`)
+      backend = await backendOf(client)
+    } catch (error) {
+      hangUp(client)
+      throw toError(error)
+    }
+    // Closed while it opened: nobody would end it.
+    if (this.#closed) {
+      hangUp(client)
+      throw new ConnectionError('This connection to PostgreSQL was closed. Try again.')
+    }
+    const session: PostgresScript = new PostgresScript({
+      client,
+      modules,
+      backend,
+      named: (fields) => this.#named(fields),
+      aside: (text, values) => this.#aside(text, values),
+      forget: () => this.#scripts.delete(session),
+    })
+    this.#scripts.add(session)
+    return session
+  }
+
+  /** pg and pg-cursor, for a connection of its own, once this driver may still open one. */
+  async #loaded(): Promise<Modules> {
+    if (this.#closed) {
+      throw new ConnectionError('This connection to PostgreSQL was closed. Try again.')
+    }
+    return loadModules(this.#modules)
+  }
+
+  /** A connection of its own, outside the pool, with the pool's settings. */
+  async #own(modules: Modules, connectTimeoutMs = this.#connectTimeoutMs): Promise<Client> {
+    const client = new modules.Client({
+      ...this.#client,
+      connectionTimeoutMillis: connectTimeoutMs,
+    })
+    // As the pool's (see #connect): the server dropping it would otherwise end the process. Its
+    // next query reports it.
+    client.on('error', () => {})
+    try {
+      await client.connect()
+    } catch (error) {
+      hangUp(client)
+      throw new ConnectionError(`Could not connect to PostgreSQL: ${(error as Error).message}`)
+    }
+    return client
+  }
+
+  /**
+   * One question on a connection of its own, for a Go whose connection is busy with a statement
+   * that won't stop: closed after, and given up on past ASIDE_MS, as a server or a proxy that
+   * stalls would leave it waiting for as long as the system lets a silent connection live.
+   */
+  async #aside(text: string, values: unknown[]): Promise<AsideOutcome> {
+    let client: Client | undefined
+    let given = false
+    const asked = (async (): Promise<AsideOutcome> => {
+      client = await this.#own(await this.#loaded(), ASIDE_MS)
+      if (given) return 'failed'
+      try {
+        const { rows } = await client.query({ text, values, rowMode: 'array', types: AS_TEXT })
+        return rows[0]?.[0] === 't' ? 'taken' : 'failed'
+      } catch (error) {
+        // The server's no: nothing is on its way.
+        if ((error as { severity?: string }).severity) return 'failed'
+        throw error
+      }
+    })()
+    let timer: NodeJS.Timeout | undefined
+    const late = new Promise<AsideOutcome>((resolve) => {
+      timer = setTimeout(() => resolve(client ? 'unanswered' : 'failed'), ASIDE_MS)
+    })
+    try {
+      return await Promise.race([asked, late])
+    } catch (error) {
+      console.error('otw-db: could not stop a PostgreSQL statement', error)
+      // Sent on a connection that then failed, it may still land; never sent, it won't.
+      return client ? 'unanswered' : 'failed'
+    } finally {
+      given = true
+      clearTimeout(timer)
+      // Left behind by the time limit, it fails later with nobody to hear it.
+      asked.catch(() => {})
+      if (client) hangUp(client)
+    }
+  }
+
   async close(): Promise<void> {
     this.#closed = true
+    // A Go's statement that runs is stopped on the server, then its connection is ended.
+    await Promise.all([...this.#scripts].map((script) => script.end()))
     const opened = this.#pool
     this.#pool = undefined
     // One that failed to open has nothing to close.
     const pool = await opened?.catch(() => undefined)
     await pool?.pool.end()
   }
+}
+
+/** How long a cancel request has to be taken before its connection is given up on. */
+const CANCEL_GRACE_MS = 1_000
+/** How long a statement has to stop after the server was asked over another connection to stop it. */
+const SIGNAL_GRACE_MS = 2_000
+/** How long a question on a connection of its own, for a statement that won't stop, may take. */
+const ASIDE_MS = 5_000
+/** How long a Go's connection has to say goodbye before its socket is closed under it. */
+const GOODBYE_MS = 5_000
+
+/**
+ * What became of a question asked on a connection of its own to stop a statement: the server
+ * took it; nothing was sent, or the server said no or had nothing to stop; or it was sent and no
+ * answer came in time, so it may still land.
+ */
+type AsideOutcome = 'taken' | 'failed' | 'unanswered'
+
+/** Which of the server's sessions a Go's is, so that only that one is ever signalled. */
+interface Backend {
+  pid: number
+  /** When it began, as STARTED writes it: a pid is used again once its session has gone. */
+  started: string
+}
+
+/** When a session began, as one text whatever the session's DateStyle and TimeZone. */
+const STARTED = "to_char(backend_start AT TIME ZONE 'UTC', 'YYYY-MM-DD HH24:MI:SS.US')"
+
+/** The session a client has on the server, or null where the server doesn't list it. */
+async function backendOf(client: Client): Promise<Backend | null> {
+  const { rows } = await client.query({
+    text: `SELECT pid, ${STARTED} FROM pg_catalog.pg_stat_activity WHERE pid = pg_catalog.pg_backend_pid()`,
+    rowMode: 'array',
+    types: AS_TEXT,
+  })
+  const [pid, started] = (rows[0] ?? []) as (string | null)[]
+  return pid && started ? { pid: Number(pid), started } : null
+}
+
+/**
+ * Signals a Go's session, by its pid and when it began, and only while it runs the statement the
+ * run sent. Behind a pooler that hands a client's transactions to other sessions, the pid the Go
+ * began on may be running someone else's statement by then: that one is left alone.
+ */
+const SIGNAL = (signal: 'pg_cancel_backend' | 'pg_terminate_backend') =>
+  `SELECT pg_catalog.${signal}(pid) FROM pg_catalog.pg_stat_activity WHERE pid = $1 AND ${STARTED} = $2 AND state = 'active' AND query <> '' AND left($3, length(query)) = query`
+
+const STUCK =
+  'The statement did not stop when it was asked to, so the connection was closed under it. Whether it finished is not known.'
+const SIGNAL_UNANSWERED =
+  'A request to stop a statement got no answer and could still stop a later one, so the connection was closed.'
+
+/** What a Go's connection is made with. */
+interface ScriptParts {
+  client: Client
+  modules: Modules
+  backend: Backend | null
+  named(fields: FieldDef[]): Promise<{ name: string; type: string }[]>
+  /** Asks something on a connection of its own (see PostgresDriver.#aside). */
+  aside(text: string, values: unknown[]): Promise<AsideOutcome>
+  /** Lets go of the connection in its driver's list, once it has ended. */
+  forget(): void
+}
+
+/**
+ * One Go's connection. A statement past its time limit, or at a Cancel, is sent PostgreSQL's
+ * cancel request; nothing more is sent until that request has been taken, since it names the
+ * connection and would stop whatever came next. One that can't be confirmed costs the client.
+ *
+ * A cancel request may never arrive (a proxy that takes TLS connections only drops it), and a
+ * statement may take it for an error it handles (PL/pgSQL can catch query_canceled). The server's
+ * own statement_timeout is no help once the Go has turned it off, as every pg_dump file does
+ * first. So a statement that hasn't stopped in the request's grace is stopped from another
+ * connection, with pg_cancel_backend; and one that still runs a grace later has its session ended
+ * with pg_terminate_backend and its socket closed: whether it finished is then not known.
+ */
+class PostgresScript implements ScriptSession {
+  readonly product = 'PostgreSQL'
+  readonly #client: Client
+  readonly #modules: Modules
+  readonly #backend: Backend | null
+  readonly #named: ScriptParts['named']
+  readonly #aside: ScriptParts['aside']
+  readonly #forget: () => void
+  /** What the server said after the last query: I outside a transaction, T inside, E failed. */
+  #status = 'I'
+  /** How many times the server has said so, and who waits for it to say so again. */
+  #readies = 0
+  #waiting: (() => void)[] = []
+  readonly #heard = (message: { status?: string }) => {
+    this.#status = message.status ?? this.#status
+    this.#readies += 1
+    for (const ready of this.#waiting.splice(0)) ready()
+  }
+  #gone: Error | null = null
+  #ended = false
+  /** A request to stop a statement went unanswered and may still land on the next. */
+  #unsure = false
+  /** The statement under way: how to stop it, and when it has answered and every stop landed. */
+  #running: { stop(): void; settled: Promise<void> } | null = null
+
+  constructor({ client, modules, backend, named, aside, forget }: ScriptParts) {
+    this.#client = client
+    this.#modules = modules
+    this.#backend = backend
+    this.#named = named
+    this.#aside = aside
+    this.#forget = forget
+    client.connection.on('readyForQuery', this.#heard)
+  }
+
+  async query(
+    sql: string,
+    { maxRows, timeoutMs, signal }: { maxRows: number; timeoutMs: number; signal?: AbortSignal },
+  ): Promise<ScriptAnswer> {
+    if (this.#gone) throw this.#gone
+    if (signal?.aborted) throw interrupted('cancel', timeoutMs)
+    const started = performance.now()
+    const readies = this.#readies
+    let stopped: 'timeout' | 'cancel' | null = null
+    let canceling: Promise<void> | undefined
+    let escalating: Promise<void> | undefined
+    let answered!: () => void
+    const over = new Promise<void>((resolve) => (answered = resolve))
+    const stop = (why: 'timeout' | 'cancel') => {
+      if (stopped) return
+      stopped = why
+      canceling = sendCancel(this.#client)
+      escalating = this.#escalate(sql, over)
+    }
+    const timer = setTimeout(() => stop('timeout'), timeoutMs)
+    const abort = () => stop('cancel')
+    signal?.addEventListener('abort', abort, { once: true })
+    let settle!: () => void
+    this.#running = { stop: abort, settled: new Promise<void>((done) => (settle = done)) }
+    let result: CursorResult
+    try {
+      result = await readCursor(this.#modules, this.#client, sql, undefined, maxRows)
+    } catch (error) {
+      if (stopped && sqlState(error) === CANCELED) throw interrupted(stopped, timeoutMs)
+      // Its connection was closed under it: whether it finished is not known.
+      if (this.#gone) throw this.#gone
+      const failed = toError(error)
+      // FATAL and PANIC end the session as they are said.
+      if (!(failed instanceof QueryError) || isFatal(error)) this.#lose(failed)
+      // The server's error comes before it says where the transaction is: a COMMIT it refused
+      // has rolled back, which whoever asks next must hear.
+      else if (!(await this.#readyAfter(readies))) {
+        this.#lose(new ConnectionError('The server didn’t say it was ready after an error.'))
+      }
+      throw failed
+    } finally {
+      clearTimeout(timer)
+      signal?.removeEventListener('abort', abort)
+      answered()
+      // What was sent to stop it names the session, not the statement, and would stop the next:
+      // the COMMIT or ROLLBACK at the end among them. It has landed or been given up on first.
+      await escalating
+      if (canceling && !(await within(canceling, CANCEL_GRACE_MS))) {
+        this.#lose(
+          new ConnectionError(
+            'A request to stop a statement wasn’t taken in time and could still stop a later one, so the connection was closed.',
+          ),
+        )
+      }
+      if (this.#unsure) this.#lose(new ConnectionError(SIGNAL_UNANSWERED))
+      this.#running = null
+      settle()
+    }
+    // As the server said with its ReadyForQuery, heard before the cursor answered.
+    const inTransaction = this.#status !== 'I'
+    return {
+      columns: await this.#named(result.fields),
+      rows: result.rows,
+      truncated: result.truncated,
+      command: result.command,
+      affectedRows: result.rowCount,
+      durationMs: Math.round(performance.now() - started),
+      inTransaction,
+    }
+  }
+
+  async inTransaction(): Promise<boolean> {
+    if (this.#gone) throw this.#gone
+    return this.#status !== 'I'
+  }
+
+  async end(): Promise<void> {
+    if (this.#ended) return
+    this.#ended = true
+    this.#forget()
+    // A statement under way is stopped as a Cancel stops it, from another connection if need be:
+    // its socket closed would leave it running on the server, holding its locks, unseen.
+    const running = this.#running
+    if (running) {
+      running.stop()
+      await running.settled
+    }
+    if (!this.#gone) await hangUp(this.#client, GOODBYE_MS)
+    this.#lose(new ConnectionError('The Go has ended.'))
+  }
+
+  /**
+   * What follows a cancel request the statement hasn't stopped for in its grace: the server is
+   * asked to cancel it from another connection, and to end its session if that doesn't stop it.
+   * Answers once every request it sent has been answered or given up on, or the statement ended.
+   */
+  async #escalate(sql: string, over: Promise<void>): Promise<void> {
+    if (await within(over, CANCEL_GRACE_MS)) return
+    const canceled = await this.#signal('pg_cancel_backend', sql)
+    if (canceled === 'unanswered') this.#unsure = true
+    // Given its grace whatever the answer: one that found nothing to cancel may have found the
+    // statement over, its answer on its way.
+    if (await within(over, SIGNAL_GRACE_MS)) return
+    const terminated = this.#signal('pg_terminate_backend', sql)
+    this.#lose(new ConnectionError(STUCK))
+    await terminated
+  }
+
+  #signal(
+    signal: 'pg_cancel_backend' | 'pg_terminate_backend',
+    sql: string,
+  ): Promise<AsideOutcome> {
+    if (!this.#backend) return Promise.resolve('failed')
+    return this.#aside(SIGNAL(signal), [this.#backend.pid, this.#backend.started, sql])
+  }
+
+  /** Whether the server says it is ready, as it does after each query, past the `readies`th time. */
+  #readyAfter(readies: number): Promise<boolean> {
+    if (this.#readies > readies) return Promise.resolve(true)
+    return within(new Promise<void>((ready) => this.#waiting.push(ready)), GOODBYE_MS)
+  }
+
+  /** The connection is of no more use: it is closed, never used again. */
+  #lose(error: Error): void {
+    if (this.#gone) return
+    this.#gone = error
+    this.#client.connection.off('readyForQuery', this.#heard)
+    // Nothing more will come: whoever waits is let go.
+    for (const ready of this.#waiting.splice(0)) ready()
+    void hangUp(this.#client)
+  }
+}
+
+/** Whether `promise` settles within `ms`. */
+async function within(promise: Promise<unknown>, ms: number): Promise<boolean> {
+  let timer: NodeJS.Timeout | undefined
+  const late = new Promise<boolean>((resolve) => {
+    timer = setTimeout(() => resolve(false), ms)
+  })
+  try {
+    return await Promise.race([promise.then(() => true), late])
+  } finally {
+    clearTimeout(timer)
+  }
+}
+
+/**
+ * Ends a connection of its own: its goodbye is waited for up to `waitMs`, then its socket is
+ * closed under it. One with a statement under way is closed at once (pg does so itself).
+ */
+async function hangUp(client: Client, waitMs = 0): Promise<void> {
+  const ended = client.end().catch(() => {})
+  if (waitMs && (await within(ended, waitMs))) return
+  ;(
+    client as unknown as { connection?: { stream?: { destroy(): void } } }
+  ).connection?.stream?.destroy()
+}
+
+/** Whether the server ended the session as it said this. */
+function isFatal(error: unknown): boolean {
+  const severity = (error as { severity?: string } | null)?.severity
+  return severity === 'FATAL' || severity === 'PANIC'
+}
+
+/** What whoever ran a stopped statement is told, by why it was stopped. */
+function interrupted(why: 'timeout' | 'cancel', timeoutMs: number): DbAdminError {
+  return why === 'cancel'
+    ? new DbAdminError('The query was canceled.', 409, 'canceled')
+    : new QueryError(`The statement ran past its ${timeoutMs} ms limit and was stopped.`, '70100')
 }
 
 /**
@@ -669,14 +1074,23 @@ async function oneStatementOnly(client: PoolClient): Promise<void> {
   )
 }
 
-/** pg's connection, as far as a session listens to it: the server's ReadyForQuery after a query. */
+/**
+ * pg's connection, as far as it is listened to: the server's ReadyForQuery after a query, and the
+ * start of a COPY TO STDOUT.
+ */
 interface Heard {
-  on(event: 'readyForQuery', listener: (message: { status?: string }) => void): void
-  off(event: 'readyForQuery', listener: (message: { status?: string }) => void): void
+  on(
+    event: 'readyForQuery' | 'copyOutResponse',
+    listener: (message: { status?: string }) => void,
+  ): void
+  off(
+    event: 'readyForQuery' | 'copyOutResponse',
+    listener: (message: { status?: string }) => void,
+  ): void
 }
 
 /** What pg keeps from the server's BackendKeyData, which a cancel request quotes. */
-interface Backend {
+interface BackendKey {
   host: string
   port: number
   processID: number | null
@@ -690,8 +1104,8 @@ interface Backend {
  * when it can't get through (a proxy that takes TLS connections only, such as Neon's).
  */
 /** Sends the cancel request. Done once the server has taken it and closed, or it couldn't be sent. */
-function sendCancel(client: PoolClient): Promise<void> {
-  const { host, port, processID, secretKey } = client as PoolClient & Backend
+function sendCancel(client: ClientBase): Promise<void> {
+  const { host, port, processID, secretKey } = client as ClientBase & BackendKey
   if (processID === null || secretKey === null) return Promise.resolve()
   const message = Buffer.alloc(16)
   message.writeInt32BE(16, 0)
@@ -734,19 +1148,44 @@ interface CursorResult {
   rowCount: number | null
 }
 
+/**
+ * What a statement that copies to or from the client is told: pg-cursor has nothing to send it
+ * and reads nothing of it. In PostgreSQL's own words for the feature, 0A000.
+ */
+const COPY_REFUSED = {
+  in: 'COPY … FROM STDIN reads its rows from the client, and the SQL editor has none to send: run it with psql, or restore a backup with Back up and restore.',
+  out: 'COPY … TO STDOUT sends its rows to the client, and the SQL editor doesn’t read them: run it with psql, or download a table with Export.',
+}
+
 /** Runs `sql` through a cursor and reads at most `maxRows`, plus one to know if there were more. */
 function readCursor(
   modules: Modules,
-  client: PoolClient,
+  client: ClientBase,
   sql: string,
   values: unknown[] | undefined,
   maxRows: number,
 ): Promise<CursorResult> {
-  const cursor = client.query(
-    new modules.Cursor(sql, values, { rowMode: 'array', types: AS_TEXT } as never),
-  )
+  const cursor = new modules.Cursor(sql, values, { rowMode: 'array', types: AS_TEXT } as never)
+  // pg hands a COPY's messages to the query that runs, and pg-cursor has no hands for them: pg
+  // throws where it reads the socket then, which ends the process. A COPY FROM STDIN is told
+  // there is nothing to copy, which the server answers with an error and leaves the session as
+  // it was; a COPY TO STDOUT's rows are let go as they come, and pg tells nobody it began.
+  let copied: 'in' | 'out' | null = null
+  Object.assign(cursor, {
+    handleCopyInResponse(connection: { sendCopyFail(message: string): void }) {
+      copied = 'in'
+      connection.sendCopyFail('The SQL editor sends no rows to copy.')
+    },
+    handleCopyData() {},
+  })
+  const connection = (client as unknown as { connection: Heard }).connection
+  const out = () => (copied ??= 'out')
+  connection.on('copyOutResponse', out)
+  client.query(cursor)
   return new Promise((resolve, reject) => {
     cursor.read(maxRows + 1, (error, rows, result) => {
+      connection.off('copyOutResponse', out)
+      if (copied) return reject(new QueryError(COPY_REFUSED[copied], '0A000'))
       if (error) return reject(error)
       const truncated = rows.length > maxRows
       const finish = () =>

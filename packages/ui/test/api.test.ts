@@ -119,3 +119,80 @@ describe('createApi for the New dialog', () => {
     ])
   })
 })
+
+describe('createApi for the SQL editor’s Go', () => {
+  /** Answers with lines of JSON, as the server streams a Go. */
+  function stream(lines: unknown[], status = 200) {
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (url: string, init: RequestInit) => {
+        sent.push({ url, body: JSON.parse(init.body as string) })
+        given.push(init)
+        const body =
+          status === 200
+            ? lines.map((l) => `${JSON.stringify(l)}\n`).join('')
+            : JSON.stringify(lines[0])
+        return new Response(body, { status })
+      }),
+    )
+  }
+
+  it('sends every statement with the run’s id and the API’s database, and hands on each line', async () => {
+    const lines = [
+      { type: 'statement', index: 1, result: { rows: [], columns: [] } },
+      { type: 'beat', index: 2, ms: 10_000 },
+      { type: 'end', ran: 2, why: 'done', transaction: 'committed', durationMs: 12 },
+    ]
+    stream(lines)
+    const heard: unknown[] = []
+    const api = createApi({ api: '/db/api' }, () => {}, 'arena_live')
+    // The editor that goes lets go of its run: the server stops it, and rolls back.
+    const signal = new AbortController().signal
+    const end = await api.script(
+      'main',
+      ['SELECT 1', 'SELECT 2'],
+      'q9',
+      (line) => heard.push(line),
+      signal,
+    )
+    expect(given[0]!.signal).toBe(signal)
+    // Which connection and database in the address, which the server reads before the body.
+    expect(sent).toEqual([
+      {
+        url: '/db/api/script?connection=main&database=arena_live',
+        body: { statements: ['SELECT 1', 'SELECT 2'], scriptId: 'q9' },
+      },
+    ])
+    expect(heard).toEqual(lines)
+    expect(end).toEqual(lines[2])
+  })
+
+  it('names the Go a statement it runs on a session of its own is one of', async () => {
+    answer({ rows: [], columns: [] })
+    const api = createApi({ api: '/db/api' }, () => {})
+    await api.query('main', 'SELECT 1', 'q1', { run: 'go-3' })
+    await api.query('main', 'SELECT 2', 'q2')
+    expect(sent).toEqual([
+      {
+        url: '/db/api/query',
+        body: { connection: 'main', sql: 'SELECT 1', queryId: 'q1', run: 'go-3' },
+      },
+      { url: '/db/api/query', body: { connection: 'main', sql: 'SELECT 2', queryId: 'q2' } },
+    ])
+  })
+
+  it('throws the API’s refusal, and says so when the answer stops before its last line', async () => {
+    stream([{ error: { code: 'read-only', message: 'Connection "main" is read-only.' } }], 403)
+    const api = createApi({ api: '/db/api' }, () => {})
+    await expect(api.script('main', ['SELECT 1'], 'q1', () => {})).rejects.toMatchObject({
+      status: 403,
+      code: 'read-only',
+    })
+    stream([{ type: 'statement', index: 1, result: { rows: [], columns: [] } }])
+    await expect(api.script('main', ['SELECT 1'], 'q2', () => {})).rejects.toMatchObject({
+      code: 'failed',
+      message:
+        'The run stopped without saying how it ended: the connection to the server was lost.',
+    })
+  })
+})

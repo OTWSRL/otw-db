@@ -179,14 +179,88 @@ test('runs the statement at the cursor, or all of them, from the SQL editor', as
   await page.keyboard.press(`${MOD}+Enter`)
   await expect(cell(page, 'Result', 3, 2)).toHaveText('user3@example.com')
   await page.keyboard.press(`Shift+${MOD}+Enter`)
-  await expect(page.getByRole('tab', { name: 'Result 2' })).toHaveAttribute('aria-selected', 'true')
+  await expect(page.getByRole('tab', { name: '2 SELECT · 1 row' })).toHaveAttribute(
+    'aria-selected',
+    'true',
+  )
   await expect(cell(page, 'Result', 1, 1)).toHaveText('second')
-  await page.getByRole('tab', { name: 'Result 1' }).click()
+  await page.getByRole('tab', { name: '1 SELECT · 3 rows' }).click()
   await expect(cell(page, 'Result', 1, 2)).toHaveText('user1@example.com')
 })
 
+test('says under the editor how many statements it holds; Go runs them all, whatever is selected', async ({
+  page,
+}) => {
+  await open(page, 'Blog')
+  await page.keyboard.press(`${MOD}+e`)
+  const bar = page.getByRole('toolbar', { name: 'Run' })
+  await expect(bar).toContainText('No statement')
+  await expect(bar.getByRole('button', { name: 'Go', exact: true })).toBeDisabled()
+  await expect(bar.getByRole('button', { name: 'Run statement' })).toBeDisabled()
+  const editor = page.locator('.tab-body:not([hidden]) .cm-content')
+  await editor.click()
+  await page.keyboard.insertText('SELECT 1 AS one;\nSELECT 2 AS two;\nSELECT 3 AS three')
+  await expect(bar).toContainText('3 statements')
+  // The first line selected, the cursor on it: Go runs every statement all the same.
+  await page.keyboard.press(`${MOD}+ArrowUp`)
+  await page.keyboard.press('Shift+End')
+  await bar.getByRole('button', { name: 'Go', exact: true }).click()
+  await expect(page.getByRole('tab', { name: /^\d/ })).toHaveText([
+    '1 SELECT · 1 row',
+    '2 SELECT · 1 row',
+    '3 SELECT · 1 row',
+  ])
+  await expect(page.getByRole('tab', { name: '3 SELECT · 1 row' })).toHaveAttribute(
+    'aria-selected',
+    'true',
+  )
+  await expect(cell(page, 'Result', 1, 1)).toHaveText('3')
+  await expect(page.getByText(/^3 of 3 ran · [\d,]+ ms$/)).toBeVisible()
+  // Run statement runs the one at the cursor: the second line's.
+  await editor.click()
+  await page.keyboard.press(`${MOD}+ArrowUp`)
+  await page.keyboard.press('ArrowDown')
+  await bar.getByRole('button', { name: 'Run statement' }).click()
+  await expect(page.getByRole('tab', { name: /^\d/ })).toHaveCount(0)
+  await expect(cell(page, 'Result', 1, 1)).toHaveText('2')
+})
+
+test('stops at the first statement that fails, shows it, and lists those not run', async ({
+  page,
+}) => {
+  await open(page, 'Blog')
+  await sql(page, 'SELECT 1 AS one;\nSELECT * FROM nowhere;\nSELECT 3;\nSELECT 4')
+  await page.getByRole('button', { name: 'Go', exact: true }).click()
+  const tabs = page.getByRole('tablist', { name: 'Results' }).getByRole('tab')
+  await expect(tabs).toHaveText(['1 SELECT · 1 row', '⚠ 2 failed', '3 not run', '4 not run'])
+  await expect(tabs.nth(1)).toHaveAttribute('aria-selected', 'true')
+  await expect(tabs.nth(2)).toBeDisabled()
+  await expect(tabs.nth(3)).toBeDisabled()
+  await expect(page.getByRole('alert')).toContainText(
+    'relation "nowhere" does not exist (line 2, column 15)',
+  )
+  await expect(page.getByText(/^2 of 4 ran · [\d,]+ ms · stopped at 2$/)).toBeVisible()
+  await tabs.nth(0).click()
+  await expect(cell(page, 'Result', 1, 1)).toHaveText('1')
+})
+
+test('says which statement runs while a Go runs, and Cancel stops it and runs no more', async ({
+  page,
+}) => {
+  await open(page, 'Blog')
+  await sql(page, 'SELECT 1;\nSELECT pg_sleep(30);\nSELECT 3')
+  await page.getByRole('button', { name: 'Go', exact: true }).click()
+  await expect(page.getByRole('button', { name: 'Running 2 of 3…' })).toBeDisabled()
+  await page.getByRole('button', { name: 'Cancel' }).click()
+  const tabs = page.getByRole('tablist', { name: 'Results' }).getByRole('tab')
+  await expect(tabs).toHaveText(['1 SELECT · 1 row', '⚠ 2 canceled', '3 not run'])
+  await expect(page.getByRole('alert')).toContainText('The query was canceled.')
+  await expect(page.getByRole('button', { name: 'Go', exact: true })).toBeEnabled()
+})
+
 // The editor is CodeMirror, more than half of the app's script. A visit that only browses tables
-// must not download it.
+// must not download it. The splitter that cuts MySQL's statements comes with it, in a small file
+// of its own, as the Import SQL dialog uses it too.
 test('fetches the SQL editor’s code when the first editor opens, and not before', async ({
   page,
 }) => {
@@ -202,12 +276,15 @@ test('fetches the SQL editor’s code when the first editor opens, and not befor
   const editor = page.locator('.tab-body:not([hidden]) .cm-content')
   await page.keyboard.press(`${MOD}+e`)
   await expect(editor).toBeVisible()
-  expect(scripts).toHaveLength(2)
-  expect(scripts[1]).toMatch(/\/assets\/Editor-[\w-]+\.js$/)
+  expect(scripts).toHaveLength(3)
+  expect(scripts.slice(1).sort()).toEqual([
+    expect.stringMatching(/\/assets\/Editor-[\w-]+\.js$/),
+    expect.stringMatching(/\/assets\/lex-[\w-]+\.js$/),
+  ])
   // A second editor has the code already.
   await page.keyboard.press(`${MOD}+e`)
   await expect(editor).toBeVisible()
-  expect(scripts).toHaveLength(2)
+  expect(scripts).toHaveLength(3)
 })
 
 test('says so when the editor’s code can’t be fetched, and tries again when asked', async ({
@@ -238,6 +315,127 @@ test('shows where a statement went wrong', async ({ page }) => {
   await expect(page.getByRole('alert')).toContainText('SQLSTATE 42P01')
 })
 
+test('keeps Go and the summary in view after a Go of many statements: the result tabs scroll', async ({
+  page,
+}) => {
+  await open(page, 'Blog')
+  await sql(
+    page,
+    Array.from({ length: 40 }, (_, i) => `SELECT ${i} AS statement_number_${i}`).join(';\n'),
+  )
+  const bar = page.getByRole('toolbar', { name: 'Run' })
+  await bar.getByRole('button', { name: 'Go', exact: true }).click()
+  const summary = page.locator('.results-summary')
+  await expect(summary).toHaveText(/^40 of 40 ran · [\d,]+ ms$/)
+  const tabs = page.getByRole('tablist', { name: 'Results' })
+  for (const width of [1280, 760]) {
+    await page.setViewportSize({ width, height: 760 })
+    const inView = async (locator: Locator) => {
+      const box = (await locator.boundingBox())!
+      expect(box.x).toBeGreaterThanOrEqual(0)
+      expect(box.x + box.width).toBeLessThanOrEqual(width)
+    }
+    await inView(bar.getByRole('button', { name: 'Go', exact: true }))
+    await inView(bar.getByRole('button', { name: 'Run statement' }))
+    await inView(bar.getByText('40 statements'))
+    await inView(summary)
+    // The last tab is past the edge until the tabs are scrolled, as a wheel or a trackpad does.
+    const last = tabs.getByRole('tab', { name: /^40 SELECT/ })
+    await tabs.hover()
+    await page.mouse.wheel(20_000, 0)
+    await expect
+      .poll(async () => {
+        const box = (await last.boundingBox())!
+        return box.x >= 0 && box.x + box.width <= width
+      })
+      .toBe(true)
+    await last.click()
+    await expect(last).toHaveAttribute('aria-selected', 'true')
+    await expect(cell(page, 'Result', 1, 1)).toHaveText('39')
+    await tabs.evaluate((el) => el.scrollTo({ left: 0 }))
+  }
+})
+
+test('keeps the focus in the bar while a Go started from the keyboard runs, and says when it starts and ends', async ({
+  page,
+}) => {
+  await open(page, 'Blog')
+  await sql(page, 'SELECT pg_sleep(1);\nSELECT pg_sleep(1);\nSELECT 3 AS three')
+  const bar = page.getByRole('toolbar', { name: 'Run' })
+  const go = bar.getByRole('button', { name: 'Go', exact: true })
+  /** What the focused element says, where it is in the editor's bar. */
+  const focusedInBar = () =>
+    page.evaluate(() => {
+      const focused = document.activeElement
+      const bar = focused?.closest('[role=toolbar]')
+      return bar?.getAttribute('aria-label') === 'Run' ? focused!.textContent : null
+    })
+  await go.focus()
+  await page.keyboard.press('Enter')
+  const live = page.locator('.tab-body:not([hidden]) .bottombar [aria-live]')
+  await expect(live).toHaveText('Running 3 statements…')
+  await expect(bar.getByRole('button', { name: /^Running \d of 3…$/ })).toBeDisabled()
+  expect(await focusedInBar()).toMatch(/^Running \d of 3…$/)
+  await expect(live).toHaveText(/^Done: 3 of 3 ran · [\d,]+ ms$/)
+  await expect(go).toBeEnabled()
+  expect(await focusedInBar()).toMatch(/^Go/)
+  // The focus is where it was: Enter runs it all again.
+  await page.keyboard.press('Enter')
+  await expect(live).toHaveText('Running 3 statements…')
+  await expect(live).toHaveText(/^Done: 3 of 3 ran/)
+})
+
+test('says what stopped a read viewer’s Go between two statements: Cancel, before statement 4', async ({
+  page,
+}) => {
+  await open(page, 'Blog (read-only)')
+  // The third statement's answer is held until Cancel is clicked: the run stops before the fourth.
+  let answers = 0
+  let release!: () => void
+  const held = new Promise<void>((resolve) => (release = resolve))
+  await page.route('**/api/query', async (route) => {
+    answers += 1
+    const response = await route.fetch()
+    if (answers === 3) await held
+    await route.fulfill({ response })
+  })
+  await sql(page, Array.from({ length: 5 }, (_, i) => `SELECT ${i + 1} AS n`).join(';\n'))
+  await page.getByRole('button', { name: 'Go', exact: true }).click()
+  await expect(page.getByRole('button', { name: 'Running 3 of 5…' })).toBeVisible()
+  await page.getByRole('button', { name: 'Cancel' }).click()
+  release()
+  const tabs = page.getByRole('tablist', { name: 'Results' }).getByRole('tab')
+  await expect(tabs).toHaveText([
+    '1 SELECT · 1 row',
+    '2 SELECT · 1 row',
+    '3 SELECT · 1 row',
+    '4 not run',
+    '5 not run',
+  ])
+  await expect(page.getByText('Canceled before statement 4.')).toBeVisible()
+  await expect(page.getByText(/^3 of 5 ran · [\d,]+ ms · stopped at 4$/)).toBeVisible()
+})
+
+test('shows a Go refused in the browser alone, and the empty results’ hint with this keyboard’s keys', async ({
+  page,
+}) => {
+  await open(page, 'Blog')
+  await page.keyboard.press(`${MOD}+e`)
+  const mac = await page.evaluate(() => /Mac|iPhone|iPad/.test(navigator.platform))
+  const hint = mac
+    ? 'Results show here. ⌘↵ runs the statement at the cursor, ⇧⌘↵ all of them.'
+    : 'Results show here. Ctrl+Enter runs the statement at the cursor, Shift+Ctrl+Enter all of them.'
+  await expect(page.getByText(hint)).toBeVisible()
+  const editor = page.locator('.tab-body:not([hidden]) .cm-content')
+  await editor.click()
+  await page.keyboard.insertText(Array(1_001).fill('SELECT 1').join(';\n'))
+  await page.getByRole('button', { name: 'Go', exact: true }).click()
+  await expect(page.getByRole('alert')).toHaveText(
+    'A Go runs 1,000 statements at most: Import SQL runs more.',
+  )
+  await expect(page.getByText('Results show here.', { exact: false })).toBeHidden()
+})
+
 test('cancels a running statement', async ({ page }) => {
   await open(page, 'Blog')
   await sql(page, 'SELECT pg_sleep(30)')
@@ -254,6 +452,79 @@ test('a read-only connection refuses writes', async ({ page }) => {
   await expect(page.getByRole('alert')).toContainText(
     'This connection is read-only: Read access runs SELECT, WITH, VALUES, TABLE, SHOW and EXPLAIN, not UPDATE.',
   )
+})
+
+test('runs a Go on one session: a transaction it leaves open is committed, and it says so', async ({
+  page,
+}) => {
+  await open(page, 'Blog')
+  await sql(
+    page,
+    'BEGIN;\nCREATE TABLE public.otw_e2e_kept (a int);\nINSERT INTO public.otw_e2e_kept VALUES (1)',
+  )
+  await page.getByRole('button', { name: 'Go', exact: true }).click()
+  await expect(page.getByText('The statements left a transaction open: committed.')).toBeVisible()
+  await page
+    .locator('.tab-body:not([hidden]) .cm-content')
+    .fill('SELECT count(*) AS n FROM public.otw_e2e_kept;\nDROP TABLE public.otw_e2e_kept')
+  await page.getByRole('button', { name: 'Go', exact: true }).click()
+  await expect(page.getByRole('tablist', { name: 'Results' }).getByRole('tab')).toHaveText([
+    '1 SELECT · 1 row',
+    '2 DROP',
+  ])
+  await expect(page.getByText(/left a transaction open/)).toBeHidden()
+})
+
+test('stops a Go whose editor is closed, and rolls back what it left open', async ({ page }) => {
+  await open(page, 'Blog')
+  await sql(page, 'BEGIN;\nCREATE TABLE public.otw_e2e_closed (a int);\nSELECT pg_sleep(2)')
+  await page.getByRole('button', { name: 'Go', exact: true }).click()
+  await expect(page.getByRole('button', { name: 'Running 3 of 3…' })).toBeVisible()
+  await page.getByRole('button', { name: 'Close Query 1' }).click()
+  // Past the sleep: a run left going would have ended and committed by now.
+  await page.waitForTimeout(3_000)
+  await sql(page, "SELECT to_regclass('public.otw_e2e_closed') IS NULL AS gone")
+  await page.keyboard.press(`${MOD}+Enter`)
+  await expect(cell(page, 'Result', 1, 1)).toHaveText('t')
+})
+
+test('rolls back what a Go left open when a statement of it fails', async ({ page }) => {
+  await open(page, 'Blog')
+  await sql(page, 'BEGIN;\nCREATE TABLE public.otw_e2e_gone (a int);\nSELECT * FROM nowhere')
+  await page.getByRole('button', { name: 'Go', exact: true }).click()
+  await expect(
+    page.getByText(
+      'The statements left a transaction open: rolled back, since they didn’t all run.',
+    ),
+  ).toBeVisible()
+  await page
+    .locator('.tab-body:not([hidden]) .cm-content')
+    .fill("SELECT to_regclass('public.otw_e2e_gone') IS NULL AS gone")
+  await page.keyboard.press(`${MOD}+Enter`)
+  await expect(cell(page, 'Result', 1, 1)).toHaveText('t')
+})
+
+test('asks once before a Go on production, saying how many of its statements may change it', async ({
+  page,
+}) => {
+  await open(page, 'Operations')
+  await sql(
+    page,
+    "SELECT 1;\nUPDATE shop.products SET price = price WHERE name = 'Pen';\nDELETE FROM shop.products WHERE false",
+  )
+  await page.getByRole('button', { name: 'Go', exact: true }).click()
+  const dialog = page.getByRole('alertdialog', { name: 'Run on production?' })
+  await expect(dialog).toContainText('2 of these 3 statements may change it:')
+  await expect(dialog.locator('pre')).toHaveText(
+    "UPDATE shop.products SET price = price WHERE name = 'Pen';\n\nDELETE FROM shop.products WHERE false",
+  )
+  await dialog.getByRole('button', { name: 'Run' }).click()
+  await expect(page.getByRole('alertdialog')).toBeHidden()
+  await expect(page.getByRole('tablist', { name: 'Results' }).getByRole('tab')).toHaveText([
+    '1 SELECT · 1 row',
+    '2 UPDATE · 1 affected',
+    '3 DELETE · 0 affected',
+  ])
 })
 
 test('asks before a write on production, and runs it only when told', async ({ page }) => {
@@ -511,6 +782,156 @@ test('lists a MySQL server’s empty databases in the sidebar, and stays on one 
       expect((await query(`DROP DATABASE IF EXISTS ${name}`)).ok()).toBe(true)
     }
   }
+})
+
+test.describe('the SQL editor on MariaDB', () => {
+  async function openMariaDb(page: Page, label: string) {
+    await signIn(page)
+    await page.getByRole('button', { name: label, exact: true }).click()
+    await expect(page.getByLabel('Connection', { exact: true })).toContainText(/MariaDB 11\.4/)
+  }
+
+  test('cuts statements as MariaDB reads them: a backslash, backticks and # hold a semicolon', async ({
+    page,
+  }) => {
+    await openMariaDb(page, 'Shop (read-only)')
+    await sql(page, "SELECT 'it\\'s; fine' AS a;\nSELECT 2 AS `b;c` # not; here\n;")
+    const bar = page.getByRole('toolbar', { name: 'Run' })
+    await expect(bar).toContainText('2 statements')
+    await bar.getByRole('button', { name: 'Go', exact: true }).click()
+    const tabs = page.getByRole('tablist', { name: 'Results' }).getByRole('tab')
+    await expect(tabs).toHaveText(['1 SELECT · 1 row', '2 SELECT · 1 row'])
+    await expect(grid(page, 'Result').getByRole('columnheader')).toContainText(['b;c'])
+    await tabs.first().click()
+    await expect(cell(page, 'Result', 1, 1)).toHaveText("it's; fine")
+  })
+
+  test('runs a Go on one session: a variable one statement sets reaches the next', async ({
+    page,
+  }) => {
+    await openMariaDb(page, 'Shop')
+    await sql(page, 'SET @x := 5;\nSELECT @x AS x')
+    await page.getByRole('button', { name: 'Go', exact: true }).click()
+    await expect(page.getByRole('tablist', { name: 'Results' }).getByRole('tab')).toHaveText([
+      '1 SET',
+      '2 SELECT · 1 row',
+    ])
+    await expect(cell(page, 'Result', 1, 1)).toHaveText('5')
+  })
+
+  test('runs each statement of a read viewer’s Go on a session of its own', async ({ page }) => {
+    await openMariaDb(page, 'Shop (read-only)')
+    await sql(page, 'SELECT @x := 5 AS x;\nSELECT @x AS x')
+    await page.getByRole('button', { name: 'Go', exact: true }).click()
+    await expect(page.getByRole('tablist', { name: 'Results' }).getByRole('tab')).toHaveText([
+      '1 SELECT · 1 row',
+      '2 SELECT · 1 row',
+    ])
+    await expect(cell(page, 'Result', 1, 1)).toHaveText('NULL')
+  })
+
+  test('runs the statement under a comment line at the cursor, not the one above it', async ({
+    page,
+  }) => {
+    // This login may not UPDATE: were the statement above run, the server would refuse it.
+    await openMariaDb(page, 'Shop (few grants)')
+    await sql(
+      page,
+      "UPDATE customers SET name = 'x' WHERE id = 0;\n# now look at it\nSELECT COUNT(*) AS n FROM customers",
+    )
+    await page.getByText('# now look at it').click()
+    await page.keyboard.press(`${MOD}+Enter`)
+    await expect(cell(page, 'Result', 1, 1)).toHaveText(/^\d+$/)
+    await expect(page.getByRole('alert')).toBeHidden()
+  })
+
+  test('asks before a Go on production of an IF that holds an INSERT', async ({ page }) => {
+    await openMariaDb(page, 'Shop')
+    await sql(
+      page,
+      [
+        'DELIMITER //',
+        "IF 0 THEN INSERT INTO customers VALUES (9, 'via if'); END IF//",
+        'DELIMITER ;',
+        'SELECT 1',
+      ].join('\n'),
+    )
+    await page.getByRole('button', { name: 'Go', exact: true }).click()
+    const dialog = page.getByRole('alertdialog', { name: 'Run on production?' })
+    await expect(dialog).toContainText('1 of these 2 statements may change it:')
+    await expect(dialog.locator('pre')).toContainText('IF 0 THEN INSERT INTO customers')
+    await dialog.getByRole('button', { name: 'Cancel' }).click()
+    await expect(page.getByRole('tablist', { name: 'Results' })).toBeHidden()
+  })
+
+  test('runs a procedure written under DELIMITER again from History, as one statement', async ({
+    page,
+  }) => {
+    await openMariaDb(page, 'Shop')
+    await sql(
+      page,
+      [
+        'DROP PROCEDURE IF EXISTS otw_e2e_again;',
+        'DELIMITER $$',
+        'CREATE PROCEDURE otw_e2e_again() BEGIN SELECT 1 AS one; SELECT 2 AS two; END$$',
+        'DELIMITER ;',
+        'DROP PROCEDURE otw_e2e_again',
+      ].join('\n'),
+    )
+    await page.getByRole('button', { name: 'Go', exact: true }).click()
+    await page.getByRole('alertdialog').getByRole('button', { name: 'Run' }).click()
+    await expect(page.getByRole('tablist', { name: 'Results' }).getByRole('tab')).toHaveText([
+      '1 DROP',
+      '2 CREATE',
+      '3 DROP',
+    ])
+    await page.getByRole('button', { name: 'History' }).click()
+    await page
+      .getByRole('list', { name: 'History' })
+      .getByRole('button', { name: /CREATE PROCEDURE otw_e2e_again/ })
+      .click()
+    await expect(page.locator('.tab-body:not([hidden]) .cm-content')).toHaveText(
+      'DELIMITER $$CREATE PROCEDURE otw_e2e_again() BEGIN SELECT 1 AS one; SELECT 2 AS two; END$$DELIMITER ;',
+    )
+    const bar = page.getByRole('toolbar', { name: 'Run' })
+    await expect(bar).toContainText('1 statement')
+    await bar.getByRole('button', { name: 'Go', exact: true }).click()
+    await page.getByRole('alertdialog').getByRole('button', { name: 'Run' }).click()
+    await expect(page.getByRole('status')).toContainText('CREATE')
+    await expect(page.getByRole('alert')).toBeHidden()
+    await page.locator('.tab-body:not([hidden]) .cm-content').fill('DROP PROCEDURE otw_e2e_again')
+    await page.keyboard.press(`${MOD}+Enter`)
+    await page.getByRole('alertdialog').getByRole('button', { name: 'Run' }).click()
+    await expect(page.getByRole('status')).toContainText('DROP')
+  })
+
+  test('runs a procedure written under DELIMITER whole', async ({ page }) => {
+    await openMariaDb(page, 'Shop')
+    await sql(
+      page,
+      [
+        'DELIMITER $$',
+        'CREATE PROCEDURE otw_e2e_two()',
+        'BEGIN',
+        '  SELECT 1 AS one;',
+        '  SELECT 2 AS two;',
+        'END$$',
+        'DELIMITER ;',
+        'CALL otw_e2e_two();',
+        'DROP PROCEDURE otw_e2e_two',
+      ].join('\n'),
+    )
+    const bar = page.getByRole('toolbar', { name: 'Run' })
+    await expect(bar).toContainText('3 statements')
+    await bar.getByRole('button', { name: 'Go', exact: true }).click()
+    const dialog = page.getByRole('alertdialog', { name: 'Run on production?' })
+    await expect(dialog).toContainText('3 of these 3 statements may change it:')
+    await dialog.getByRole('button', { name: 'Run' }).click()
+    const tabs = page.getByRole('tablist', { name: 'Results' }).getByRole('tab')
+    await expect(tabs).toHaveText(['1 CREATE', '2 CALL · 1 row', '3 DROP'])
+    await tabs.nth(1).click()
+    await expect(cell(page, 'Result', 1, 1)).toHaveText('1')
+  })
 })
 
 test.describe('making a database with New', () => {
@@ -4047,9 +4468,10 @@ INSERT INTO ${table} VALUES (2);
     ).toBeVisible()
   })
 
-  // The dialog, and all that reads, splits, checks and sends a file, are one file of their own:
-  // a visit that imports nothing never downloads it, and an import downloads nothing else.
-  test('fetches the import’s code when the dialog first opens: one script, for the whole import', async ({
+  // The dialog, and all that reads, checks and sends a file, are one file of their own, and the
+  // splitter it shares with the SQL editor another: a visit that imports nothing never downloads
+  // them, and an import downloads nothing else.
+  test('fetches the import’s code when the dialog first opens: its own and the splitter’s, for the whole import', async ({
     page,
   }) => {
     const scripts: string[] = []
@@ -4064,11 +4486,14 @@ INSERT INTO ${table} VALUES (2);
     await expect(dialog.getByRole('status').filter({ hasText: 'Imported' })).toContainText(
       'Imported 1 statement',
     )
-    expect(scripts).toHaveLength(2)
-    expect(scripts[1]).toMatch(/\/assets\/ImportDialog-[\w-]+\.js$/)
+    expect(scripts).toHaveLength(3)
+    expect(scripts.slice(1).sort()).toEqual([
+      expect.stringMatching(/\/assets\/ImportDialog-[\w-]+\.js$/),
+      expect.stringMatching(/\/assets\/lex-[\w-]+\.js$/),
+    ])
     // A second dialog has the code already.
     await dialog.getByRole('button', { name: 'Close' }).click()
     await expect((await importDialog(page)).getByLabel('SQL file')).toBeVisible()
-    expect(scripts).toHaveLength(2)
+    expect(scripts).toHaveLength(3)
   })
 })

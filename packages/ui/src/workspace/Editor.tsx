@@ -27,7 +27,10 @@ import {
   placeholder,
 } from '@codemirror/view'
 import { tags } from '@lezer/highlight'
-import { useEffect, useRef } from 'react'
+import { useEffect, useMemo, useRef } from 'react'
+import { GO_KEYS, MAC, RUN_KEYS } from '../keys.ts'
+import { statementAt, type Statement } from '../sql.ts'
+import { splitScript, type SplitDialect } from '../split.ts'
 
 /** Colors from the theme's tokens, so the editor follows light and dark with the rest. */
 const highlight = HighlightStyle.define([
@@ -67,8 +70,15 @@ const theme = EditorView.theme({
 export interface EditorProps {
   value: string
   onChange(value: string): void
-  /** ⌘↵ runs the statement at the cursor, ⇧⌘↵ them all. */
-  onRun(mode: 'current' | 'all', text: string, cursor: number): void
+  /**
+   * Runs statements of the text: the one at the cursor (⌘↵, Run statement), or every one in
+   * order, whatever is selected (⇧⌘↵, Go). Never called with none.
+   */
+  onRun(mode: 'current' | 'all', statements: Statement[]): void
+  /** While a run is under way, the number of the statement it is at and of all it runs. */
+  running: { at: number; of: number } | null
+  /** How the text is cut into statements: by the rules of the server it runs on. */
+  split: SplitDialect
   /** Tables (and their columns, where known) for completion. */
   schema: SQLNamespace
   /** Where unqualified names are looked up, such as `public`. */
@@ -85,11 +95,16 @@ const DIALECTS: Record<string, SQLDialect> = {
   sqlite: SQLite,
 }
 
-/** The SQL editor: CodeMirror 6, in the database's dialect, completion from the schema. */
+/**
+ * The SQL editor: CodeMirror 6, in the database's dialect, completion from the schema, and a bar
+ * under it that says how many statements it holds, with Run statement and Go.
+ */
 export function Editor({
   value,
   onChange,
   onRun,
+  running,
+  split,
   schema,
   defaultSchema,
   kind,
@@ -99,17 +114,26 @@ export function Editor({
   const host = useRef<HTMLDivElement>(null)
   const view = useRef<EditorView | null>(null)
   const language = useRef(new Compartment())
-  // The latest callbacks, for key bindings made once.
-  const callbacks = useRef({ onChange, onRun })
+  // The latest callbacks and settings, for key bindings made once.
+  const latest = useRef({ onChange, onRun, split, running })
   useEffect(() => {
-    callbacks.current = { onChange, onRun }
+    latest.current = { onChange, onRun, split, running }
   })
+  const statements = useMemo(() => splitScript(value, split), [value, split])
+
+  /** Runs what `mode` asks for of the text as it is now, cut by the server's rules. */
+  const runFrom = (v: EditorView, mode: 'current' | 'all'): boolean => {
+    const { onRun: run, split: rules, running: busy } = latest.current
+    if (busy) return true
+    const all = splitScript(v.state.doc.toString(), rules)
+    const at = statementAt(all, v.state.selection.main.head)
+    const targets = mode === 'all' ? all : at ? [at] : []
+    if (targets.length) run(mode, targets)
+    return true
+  }
 
   useEffect(() => {
-    const run = (mode: 'current' | 'all') => (v: EditorView) => {
-      callbacks.current.onRun(mode, v.state.doc.toString(), v.state.selection.main.head)
-      return true
-    }
+    const run = (mode: 'current' | 'all') => (v: EditorView) => runFrom(v, mode)
     const editor = new EditorView({
       parent: host.current!,
       // A shadow root, inside a host's page: the editor's styles go there, not to the document.
@@ -142,11 +166,11 @@ export function Editor({
             ...completionKeymap,
             indentWithTab,
           ]),
-          placeholder('SELECT * FROM …   ⌘↵ runs the statement at the cursor'),
+          placeholder(`SELECT * FROM …   ${RUN_KEYS} runs the statement at the cursor`),
           EditorView.lineWrapping,
           EditorView.contentAttributes.of({ 'aria-label': label }),
           EditorView.updateListener.of((update) => {
-            if (update.docChanged) callbacks.current.onChange(update.state.doc.toString())
+            if (update.docChanged) latest.current.onChange(update.state.doc.toString())
           }),
           theme,
         ],
@@ -173,5 +197,48 @@ export function Editor({
     })
   }, [schema, defaultSchema, dialect])
 
-  return <div className="editor" ref={host} />
+  // While a run is under way the buttons say no without being disabled: a disabled button can't
+  // hold the focus, which one pressed from the keyboard has, and it would fall to the page.
+  const none = !running && statements.length === 0
+  const busy = running ? true : undefined
+  return (
+    <div className="editor-pane">
+      <div className="editor" ref={host} />
+      <div className="editor-bar" role="toolbar" aria-label="Run">
+        <span className="editor-count">{countOf(statements.length)}</span>
+        <button
+          type="button"
+          className="button"
+          disabled={none}
+          aria-disabled={busy}
+          aria-keyshortcuts={MAC ? 'Meta+Enter' : 'Control+Enter'}
+          onClick={() => view.current && runFrom(view.current, 'current')}
+        >
+          Run statement <kbd aria-hidden="true">{RUN_KEYS}</kbd>
+        </button>
+        <button
+          type="button"
+          className="button primary"
+          disabled={none}
+          aria-disabled={busy}
+          aria-keyshortcuts={MAC ? 'Shift+Meta+Enter' : 'Shift+Control+Enter'}
+          onClick={() => view.current && runFrom(view.current, 'all')}
+        >
+          {running ? (
+            `Running ${running.at} of ${running.of}…`
+          ) : (
+            <>
+              Go <kbd aria-hidden="true">{GO_KEYS}</kbd>
+            </>
+          )}
+        </button>
+      </div>
+    </div>
+  )
+}
+
+/** "3 statements", as the bar says it. */
+function countOf(statements: number): string {
+  if (statements === 0) return 'No statement'
+  return `${statements.toLocaleString('en')} statement${statements === 1 ? '' : 's'}`
 }

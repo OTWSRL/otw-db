@@ -31,7 +31,7 @@ export default defineConfig({
     assetsInlineLimit: 0,
     cssCodeSplit: false,
     modulePreload: false,
-    // The editor's file is 405 KB (131 KB gzipped), kept a year by browsers.
+    // The editor's file is 407 KB (132 KB gzipped), kept a year by browsers.
     chunkSizeWarningLimit: 500,
   },
 })

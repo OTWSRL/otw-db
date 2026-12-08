@@ -3,6 +3,7 @@ import { storageScope } from '../address.ts'
 import type { CreateOptions } from '@otwdesign/db-core'
 import type { Api, ApiError, Connection, ServerInfo, TableSummary } from '../api.ts'
 import { loadHistory } from '../history.ts'
+import { MAC, MOD } from '../keys.ts'
 import { loadTabs, saveTabs, tabsReducer } from '../tabs.ts'
 import { Icon } from '../ui/icons.tsx'
 import {
@@ -76,9 +77,6 @@ export function schemaShown(
   return firstSchema(tables, database, listed)
 }
 
-const MAC = typeof navigator !== 'undefined' && /Mac|iPhone|iPad/.test(navigator.platform)
-export const MOD = MAC ? '⌘' : 'Ctrl+'
-
 interface Props {
   api: Api
   connection: Connection
@@ -108,6 +106,8 @@ export function Workspace({
   const [tables, setTables] = useState<TableSummary[] | null>(null)
   /** The schemas the server lists (MySQL's databases, empty ones too); undefined where it lists none. */
   const [listed, setListed] = useState<string[] | undefined>(undefined)
+  /** The sql_mode a session starts with, where the server has one (MySQL); null until read. */
+  const [sqlMode, setSqlMode] = useState<string | null>(null)
   const [error, setError] = useState<ApiError | null>(null)
   const [schema, setSchema] = useState<string | null>(null)
   const [tabs, dispatch] = useReducer(tabsReducer, scope, loadTabs)
@@ -144,13 +144,14 @@ export function Workspace({
   useEffect(() => {
     let current = true
     Promise.all([api.info(connection.name), api.catalog(connection.name)]).then(
-      ([i, { tables: t, schemas }]) => {
+      ([i, { tables: t, schemas, sqlMode: mode }]) => {
         if (!current) return
         const pending = pendingSchema.current
         pendingSchema.current = null
         setInfo(i)
         setTables(t)
         setListed(schemas)
+        setSqlMode(mode ?? null)
         setError(null)
         setSchema((s) => schemaShown(s, t, i.database, schemas, pending))
       },
@@ -239,6 +240,12 @@ export function Workspace({
     for (const t of tables ?? []) (ns[t.schema] ??= {})[t.name] = []
     return ns
   }, [tables])
+  // Made anew only when what it holds changes, so the editors cut their text again only then.
+  const mariadb = info?.product === 'MariaDB'
+  const split = useMemo(
+    () => ({ kind: connection.kind, mariadb, sqlMode }),
+    [connection.kind, mariadb, sqlMode],
+  )
   const tag = connection.tag ? `tag-${connection.tag}` : ''
   const current =
     activeTab?.kind === 'table' ? { schema: activeTab.schema, table: activeTab.table } : null
@@ -403,6 +410,7 @@ export function Workspace({
                   schema={namespace}
                   defaultSchema={schema ?? 'public'}
                   kind={connection.kind}
+                  split={split}
                   active={tab.id === tabs.active}
                   onHistory={() => setHistory(loadHistory(scope))}
                 />

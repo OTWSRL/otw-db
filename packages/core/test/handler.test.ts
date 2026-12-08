@@ -1,6 +1,7 @@
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import {
   createDbAdmin,
+  DEFAULT_LIMITS,
   QueryError,
   renderIndex,
   ROUTES,
@@ -166,7 +167,9 @@ describe('createDbAdmin', () => {
           backup: false,
           import: false,
           create: false,
+          script: false,
         },
+        maxRows: 1_000,
       },
       expect.objectContaining({ name: 'reports', access: 'read', tag: null }),
     ])
@@ -708,6 +711,20 @@ describe('createDbAdmin', () => {
     expect(await tablesOf(MAIN, fakeDriver())).not.toHaveProperty('schemas')
   })
 
+  it('says the sql_mode a session starts with beside the tables, where the driver says it', async () => {
+    const mysqlLike = fakeDriver({
+      kind: 'mysql',
+      schemas: async () => ['shop'],
+      sqlMode: async () => 'ANSI_QUOTES,STRICT_TRANS_TABLES',
+    })
+    const { admin } = setup({ connections: [MAIN] }, mysqlLike)
+    const answer = await json(await admin.fetch(call('/db/api/tables?connection=main')))
+    expect(answer.body).toMatchObject({ sqlMode: 'ANSI_QUOTES,STRICT_TRANS_TABLES' })
+    const other = setup({ connections: [MAIN] })
+    const plain = await json(await other.admin.fetch(call('/db/api/tables?connection=main')))
+    expect(plain.body).not.toHaveProperty('sqlMode')
+  })
+
   it('reads tables, a table and a page of rows', async () => {
     const { admin, audit } = setup()
     const tables = await json(await admin.fetch(call('/db/api/tables?connection=main')))
@@ -890,6 +907,19 @@ describe('createDbAdmin', () => {
     leaving.abort()
     await answer
     expect(signal!.aborted).toBe(true)
+  })
+
+  it('gives a Go of the SQL editor 5 minutes unless told otherwise, and takes a whole number of milliseconds', () => {
+    expect(DEFAULT_LIMITS).toEqual({ maxRows: 1_000, timeoutMs: 30_000, scriptMs: 300_000 })
+    const withLimit = (scriptMs: number) => () =>
+      void createDbAdmin({ connections: [], authorize: () => null, limits: { scriptMs } })
+    expect(withLimit(1)).not.toThrow()
+    expect(withLimit(2_147_483_647)).not.toThrow()
+    for (const wrong of [0, 1.5, 2_147_483_648, Number.NaN]) {
+      expect(withLimit(wrong)).toThrow(
+        `limits.scriptMs is a whole number from 1 to 2147483647, not ${wrong}.`,
+      )
+    }
   })
 
   it('opens a connection’s driver once, and closes it with close()', async () => {

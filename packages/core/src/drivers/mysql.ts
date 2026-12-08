@@ -1,5 +1,6 @@
 import type { Connection as CallbackConnection } from 'mysql2'
 import type {
+  Connection,
   ConnectionOptions,
   FieldPacket,
   Pool,
@@ -16,6 +17,7 @@ import {
   killQuery,
   loadMySql,
   watchStatement,
+  type KillOutcome,
   type MySql,
 } from './mysql-connection.ts'
 import { refuseBeyondReadingMysql } from './read-only.ts'
@@ -31,6 +33,8 @@ import type {
   QueryResult,
   ResultSet,
   RowsRequest,
+  ScriptAnswer,
+  ScriptSession,
   ServerInfo,
   SqlDialect,
   TableDetail,
@@ -140,6 +144,12 @@ const EXPORT_BATCH = 1_000
 const INTERRUPTED = 1317
 /** How long KILL QUERY gets to end a statement before its connection is closed under it. */
 const KILL_GRACE_MS = 2_000
+/** The server's status with every OK: a transaction is open. */
+const IN_TRANSACTION = 0x0001
+/** The time limit of a Go's own questions to its session, which ask and change nothing. */
+const OWN_MS = 30_000
+/** How long the server has to hang up after a Go's goodbye. */
+const GOODBYE_MS = 5_000
 
 /** MySQL's column types by number, as the protocol sends them. */
 const TYPES: Record<number, string> = {
@@ -207,6 +217,8 @@ class MySqlDriver implements Driver {
   readonly #importers = new Set<Importer>()
   /** Those still opening: `close()` waits for each, and ends it with the others once it is open. */
   readonly #opening = new Set<Promise<unknown>>()
+  /** The SQL editor's Go runs whose connections are open. */
+  readonly #scripts = new Set<ScriptSession>()
   #closed = false
 
   constructor(url: string) {
@@ -300,6 +312,11 @@ class MySqlDriver implements Driver {
     )
     // Sorted here: the catalog's collation ignores case and puts `_` after the letters.
     return rows.flatMap(([name]) => (name == null ? [] : [name])).sort()
+  }
+
+  async sqlMode(): Promise<string> {
+    const [row] = await this.#catalog('SELECT @@SESSION.sql_mode')
+    return row?.[0] ?? ''
   }
 
   async table(schema: string, name: string): Promise<TableDetail | null> {
@@ -597,6 +614,42 @@ class MySqlDriver implements Driver {
   }
 
   /**
+   * A connection of its own for one Go of the SQL editor, with the pool's settings: one statement
+   * a query, whatever the URL asks. It never goes back to the pool: what the statements set,
+   * lock or leave open ends with it. SELECTs are capped at the row limit as it opens, once: set
+   * before each statement, that would be a statement of the tool's between two of the viewer's,
+   * and ROW_COUNT() and SHOW WARNINGS would read of it. Rows past the limit are counted and let
+   * go as they arrive, so a session that sets its own cap holds no more of them.
+   */
+  async script({ maxRows }: { maxRows: number; timeoutMs: number }): Promise<ScriptSession> {
+    this.#refuseClosed()
+    const mysql = await loadMySql()
+    let connection: Connection
+    try {
+      // Settings of its own: mysql2 writes the URL's options into the object it is given.
+      connection = await mysql.createConnection(connectionOptions(this.#url))
+    } catch (error) {
+      throw new ConnectionError(`Could not connect to MySQL: ${(error as Error).message}`)
+    }
+    const session: MySqlScript = new MySqlScript(connection, mysql, this.#single, () =>
+      this.#scripts.delete(session),
+    )
+    this.#scripts.add(session)
+    try {
+      const { rows } = await session.query('SELECT VERSION()', { maxRows: 1, timeoutMs: OWN_MS })
+      session.product = serverOf(rows[0]?.[0] ?? '').product
+      await session.query(`SET SESSION sql_select_limit = ${whole(maxRows) + 1}`, {
+        maxRows: 0,
+        timeoutMs: OWN_MS,
+      })
+    } catch (error) {
+      await session.end()
+      throw error
+    }
+    return session
+  }
+
+  /**
    * A connection for one import, open until its `end()`, or this driver's `close()`. The code
    * for it is loaded with the first.
    */
@@ -636,11 +689,248 @@ class MySqlDriver implements Driver {
       // One that is still opening has a connection nobody here knows of yet: it is waited
       // for, and ended with the others. Until then this driver is not closed.
       await Promise.all([...this.#opening])
-      await Promise.all([...this.#importers].map((importer) => importer.end()))
+      await Promise.all([
+        ...[...this.#importers].map((importer) => importer.end()),
+        ...[...this.#scripts].map((script) => script.end()),
+      ])
     } finally {
       if (opened) await (await opened).pool.end()
     }
   }
+}
+
+/** What a Go's statement answered, as far as the session reads it. */
+interface Answer {
+  rows: (string | null)[][]
+  /** The columns of the result whose rows were read: the first, where there are several. */
+  fields: FieldPacket[]
+  /** Rows the last OK says were changed; null where a result has rows. */
+  affected: number | null
+  /** More rows came than were kept. */
+  truncated: boolean
+  /**
+   * The status the answer ended with, an OK's or the end of rows', which says whether a
+   * transaction is open; none where it wasn't heard.
+   */
+  status?: number
+}
+
+const STUCK =
+  'The statement did not stop when it was asked to, so the connection was closed under it. Whether it finished is not known.'
+const KILL_UNANSWERED =
+  'A request to stop a statement got no answer and could still stop a later one, so the connection was closed.'
+
+/**
+ * One Go's connection to MySQL or MariaDB. A statement is watched as the driver watches its own:
+ * past its time limit, or at a Cancel, it is sent KILL QUERY from a connection of its own, and
+ * nothing more is sent until that kill has been answered, since a kill names the connection and
+ * would stop whatever came next. One left unanswered costs the connection.
+ */
+class MySqlScript implements ScriptSession {
+  /** MySQL or MariaDB, as the server said as the session opened. */
+  product = 'MySQL'
+  readonly #connection: Connection
+  readonly #core: CallbackConnection
+  readonly #kill: (threadId: number) => Promise<KillOutcome>
+  readonly #forget: () => void
+  /** Why the connection is of no more use, once it is. */
+  #gone: Error | null = null
+  /** Told when the connection goes while a statement waits for its answer. */
+  #waiting: ((error: Error) => void) | null = null
+  #ended = false
+
+  constructor(
+    connection: Connection,
+    mysql: MySql,
+    options: ConnectionOptions,
+    forget: () => void,
+  ) {
+    this.#connection = connection
+    // The connection underneath takes a statement without a callback, and hands its rows over
+    // one by one; the promise one keeps them all.
+    this.#core = (connection as unknown as { connection: CallbackConnection }).connection
+    this.#kill = (threadId) => killQuery(mysql, options, threadId)
+    this.#forget = forget
+    // With no listener, the connection's own error would end the process.
+    this.#core.on('error', (error: Error) =>
+      this.#lose(new ConnectionError(`The MySQL connection failed: ${error.message}`)),
+    )
+  }
+
+  async query(
+    sql: string,
+    { maxRows, timeoutMs, signal }: { maxRows: number; timeoutMs: number; signal?: AbortSignal },
+  ): Promise<ScriptAnswer> {
+    const started = performance.now()
+    const { rows, fields, affected, truncated, status } = await this.#statement(sql, {
+      maxRows,
+      timeoutMs,
+      ...(signal ? { signal } : {}),
+    })
+    return {
+      columns: fields.map(named),
+      rows,
+      truncated,
+      command: (/^\s*(\w+)/.exec(stripComments(sql))?.[1] ?? '').toUpperCase(),
+      affectedRows: affected ?? (truncated ? null : rows.length),
+      durationMs: Math.round(performance.now() - started),
+      ...(status === undefined ? {} : { inTransaction: (status & IN_TRANSACTION) !== 0 }),
+    }
+  }
+
+  async inTransaction(): Promise<boolean> {
+    // A statement that does nothing, for the status its OK carries: after rows there is none.
+    const { status } = await this.#statement('DO 0', { maxRows: 0, timeoutMs: OWN_MS })
+    if (status === undefined)
+      throw new ConnectionError('MySQL did not say whether a transaction is open.')
+    return (status & IN_TRANSACTION) !== 0
+  }
+
+  async end(): Promise<void> {
+    if (this.#ended) return
+    this.#ended = true
+    this.#forget()
+    if (!this.#gone) {
+      let late: NodeJS.Timeout | undefined
+      // The goodbye, waited for a while: a server that doesn't answer it is hung up on.
+      await Promise.race([
+        this.#connection.end().catch(() => {}),
+        new Promise((resolve) => (late = setTimeout(resolve, GOODBYE_MS))),
+      ])
+      clearTimeout(late)
+    }
+    this.#lose(new ConnectionError('The Go has ended.'))
+  }
+
+  /** One statement, sent and watched; it answers once any kill sent for it has been answered too. */
+  async #statement(
+    sql: string,
+    { maxRows, timeoutMs, signal }: { maxRows: number; timeoutMs: number; signal?: AbortSignal },
+  ): Promise<Answer> {
+    if (this.#gone) throw this.#gone
+    // Refused here, with nothing sent, if `signal` has already aborted.
+    const watch = watchStatement(
+      { threadId: this.#core.threadId, destroy: () => this.#lose(new ConnectionError(STUCK)) },
+      { timeoutMs, graceMs: KILL_GRACE_MS, kill: this.#kill, ...(signal ? { signal } : {}) },
+    )
+    try {
+      const answer = this.#send(sql, maxRows)
+      // Abandoned, it fails later with its connection gone: nobody is left to hear that.
+      answer.catch(() => {})
+      const abandoned = watch.abandoned.then((why) => {
+        throw interrupted(why, timeoutMs)
+      })
+      const got = await Promise.race([answer, abandoned])
+      // Stopped, it may still answer as if it had finished: a SLEEP that was killed answers 1.
+      if (watch.stopped) throw interrupted(watch.stopped, timeoutMs)
+      return got
+    } catch (error) {
+      if (watch.stopped && !(error instanceof DbAdminError)) {
+        throw interrupted(watch.stopped, timeoutMs)
+      }
+      const failed = toError(error)
+      if (
+        !(failed instanceof QueryError) &&
+        !(failed instanceof DbAdminError && failed.code === 'canceled')
+      ) {
+        this.#lose(failed)
+      }
+      throw failed
+    } finally {
+      watch.end()
+      // A kill still on its way would stop the next statement: the COMMIT or ROLLBACK at the end
+      // among them. One that got no answer may still come, so the connection goes.
+      if ((await watch.settled()) === 'unanswered') this.#lose(new ConnectionError(KILL_UNANSWERED))
+    }
+  }
+
+  /**
+   * Sends `sql` as one query and reads its answer as it arrives: the first result's rows up to
+   * `maxRows`, the rest counted and let go, and the last OK's count and status.
+   */
+  #send(sql: string, maxRows: number): Promise<Answer> {
+    return new Promise<Answer>((resolve, reject) => {
+      this.#waiting = reject
+      const rows: (string | null)[][] = []
+      let fields: FieldPacket[] | undefined
+      /** Which of the statement's results has its rows kept, and how many results have begun. */
+      let kept = -1
+      let results = 0
+      let truncated = false
+      let affected: number | null = null
+      let status: number | undefined
+      let failure: unknown
+      const query = this.#core.query({ sql, rowsAsArray: true, typeCast: asBytes })
+      hearRowsEnd(query, (heard) => (status = heard))
+      query.on('fields', (given?: FieldPacket[]) => {
+        if (given && fields === undefined) {
+          fields = given
+          kept = results
+        }
+        // A result's rows end with a status of their own, which comes after them.
+        if (given) status = undefined
+        results += 1
+      })
+      query.on('result', (row: unknown, index?: number) => {
+        if (Array.isArray(row)) {
+          if (index !== kept) return
+          if (rows.length < maxRows) rows.push(toText(row, fields!))
+          else truncated = true
+          return
+        }
+        const ok = row as { affectedRows: number; serverStatus: number }
+        affected = ok.affectedRows
+        status = ok.serverStatus
+      })
+      query.on('error', (error: unknown) => (failure = error))
+      query.on('end', () => {
+        this.#waiting = null
+        if (failure) reject(failure)
+        else
+          resolve({
+            rows,
+            fields: fields ?? [],
+            affected: fields ? null : affected,
+            truncated,
+            ...(status === undefined ? {} : { status }),
+          })
+      })
+    })
+  }
+
+  /** The connection is of no more use: it is closed, and a statement waiting on it is told. */
+  #lose(error: Error): void {
+    if (this.#gone) return
+    this.#gone = error
+    this.#core.destroy()
+    this.#waiting?.(error)
+    this.#waiting = null
+  }
+}
+
+/** How mysql2 reads one packet of a result's rows; it answers with what reads the next. */
+type RowReader = (
+  this: unknown,
+  packet: { isEOF(): boolean; eofStatusFlags(): number },
+  connection: unknown,
+) => unknown
+
+/**
+ * Hears the status the server sends where a result's rows end, as it does with an OK: whether a
+ * transaction is open after a SELECT. mysql2 reads it and passes it on to nobody, so its reader
+ * of rows is wrapped, for this one query. A mysql2 that reads rows otherwise leaves the status
+ * after rows unheard, and the Go then knows less, as it did before.
+ */
+function hearRowsEnd(query: unknown, heard: (status: number) => void): void {
+  const row = (Object.getPrototypeOf(query) as { row?: RowReader } | null)?.row
+  if (typeof row !== 'function') return
+  const reader: RowReader = function (packet, connection) {
+    if (packet.isEOF()) heard(packet.eofStatusFlags())
+    const next = row.call(this, packet, connection)
+    // The next packet is read by what this one answers: this reader again, while rows come.
+    return next === row ? reader : next
+  }
+  ;(query as { row: RowReader }).row = reader
 }
 
 /** Every value as the server's bytes; `toText` reads them as text, or bytes as hex. */

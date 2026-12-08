@@ -759,10 +759,18 @@ describe.each([
         // Nor by the connection the tool asks on, which is running a statement as it asks: after
         // a restart of the database server it may be the one that has the number. The server
         // numbers its connections in turn, so the next one's can be told, other tests allowing.
+        // On this file's own login: another file's connection that takes the number runs as root,
+        // which a statement of the login's own last import never does.
         for (let attempt = 0; attempt < 3; attempt += 1) {
           const last = await someoneElse()
-          const started = await begin(admin, { previousThread: last.threadId + 1 })
-          await finish(admin, started.import)
+          const started = await begin(admin, {
+            connection: 'limited',
+            previousThread: last.threadId + 1,
+          })
+          const ended = await admin.fetch(
+            call('/import-end', { body: { connection: 'limited', import: started.import } }),
+          )
+          expect(ended.status, await ended.clone().text()).toBe(200)
         }
         // On its own login's connection, that statement is in the way.
         const held = await admin.fetch(

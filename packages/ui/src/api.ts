@@ -18,6 +18,11 @@ import type {
   RestorePlan,
   RestoreResult,
   ResultSet,
+  ScriptEndLine,
+  ScriptLine,
+  ScriptResult,
+  ScriptStop,
+  ScriptTransaction,
   ServerInfo,
   TableDetail,
   TableSummary,
@@ -45,6 +50,11 @@ export type {
   Filter,
   QueryResult,
   ResultSet,
+  ScriptEndLine,
+  ScriptLine,
+  ScriptResult,
+  ScriptStop,
+  ScriptTransaction,
   ServerInfo,
   TableDetail,
   TableSummary,
@@ -61,6 +71,8 @@ export interface Connection {
   access: Access
   /** Null when this server has no driver for its kind yet. */
   capabilities: Capabilities | null
+  /** The rows a statement's result keeps at most (`limits.maxRows`); absent from older servers. */
+  maxRows?: number
 }
 
 /** What the API answered instead of a result. */
@@ -181,16 +193,29 @@ export function createApi(config: UiConfig, onUnauthorized: () => void, database
       on<{ info: ServerInfo }>(`/info?${q({ connection })}`).then((r) => r.info),
     tables: (connection: string) =>
       on<{ tables: TableSummary[] }>(`/tables?${q({ connection })}`).then((r) => r.tables),
-    /** The tables, and where the server lists them (MySQL) its schemas, empty ones too. */
+    /**
+     * The tables; where the server lists them (MySQL) its schemas, empty ones too; and where it
+     * has one (MySQL), the sql_mode a session starts with, which the editor's statements are cut by.
+     */
     catalog: (connection: string) =>
-      on<{ tables: TableSummary[]; schemas?: string[] }>(`/tables?${q({ connection })}`),
+      on<{ tables: TableSummary[]; schemas?: string[]; sqlMode?: string }>(
+        `/tables?${q({ connection })}`,
+      ),
     table: (connection: string, schema: string, name: string) =>
       on<{ table: TableDetail }>(`/table?${q({ connection, schema, name })}`).then((r) => r.table),
     rows: (request: RowsQuery, signal?: AbortSignal) => on<ResultSet>('/rows', request, signal),
     count: (request: Omit<RowsQuery, 'limit' | 'offset' | 'order'>, signal?: AbortSignal) =>
       on<{ count: number }>('/count', request, signal).then((r) => r.count),
-    query: (connection: string, sql: string, queryId: string, signal?: AbortSignal) =>
-      on<QueryResult>('/query', { connection, sql, queryId }, signal),
+    /**
+     * One statement, on a session of its own. `run` is the Go it is one of, where the editor runs
+     * a Go a statement at a time: the audit logs it with each.
+     */
+    query: (
+      connection: string,
+      sql: string,
+      queryId: string,
+      { signal, run }: { signal?: AbortSignal; run?: string } = {},
+    ) => on<QueryResult>('/query', { connection, sql, queryId, ...(run ? { run } : {}) }, signal),
     apply: (request: {
       connection: string
       schema: string
@@ -208,6 +233,39 @@ export function createApi(config: UiConfig, onUnauthorized: () => void, database
       const filename =
         /filename="([^"]+)"/.exec(disposition)?.[1] ?? `${request.table}.${request.format}`
       return { blob: await response.blob(), filename }
+    },
+    /**
+     * A Go: every statement, run in order on one session of their own (a write viewer's, on
+     * MySQL, MariaDB and PostgreSQL). `onLine` hears each line as it comes; the last, which says
+     * how the run ended, is what it resolves with. Cancel takes `scriptId` as a query's id.
+     * `signal` lets go of the run: the server stops it then, as when the browser leaves.
+     */
+    script: async (
+      connection: string,
+      statements: string[],
+      scriptId: string,
+      onLine: (line: ScriptLine) => void,
+      signal?: AbortSignal,
+    ): Promise<ScriptEndLine> => {
+      // The connection and database in the address: the server takes a place for the run
+      // before it reads the statements.
+      const where = q({ connection, ...(database ? { database } : {}) })
+      const response = await send(`/script?${where}`, { statements, scriptId }, signal)
+      if (!response.ok) throw await failure(response)
+      let last: ScriptEndLine | null = null
+      for await (const line of ndjson(response)) {
+        const read = line as ScriptLine
+        if (read.type === 'end') last = read
+        onLine(read)
+      }
+      if (!last) {
+        throw new ApiError(
+          0,
+          'failed',
+          'The run stopped without saying how it ended: the connection to the server was lost.',
+        )
+      }
+      return last
     },
     cancel: (queryId: string) =>
       call<{ canceled: boolean }>('/cancel', { queryId }).then((r) => r.canceled),

@@ -76,3 +76,15 @@ export type {
   ImportStatus,
   ImportStoppedLine,
 } from './import/protocol.ts'
+// Types only: a Go's code loads on the first run of the SQL editor's Go.
+export type {
+  ScriptBeatLine,
+  ScriptEndLine,
+  ScriptError,
+  ScriptLine,
+  ScriptRequest,
+  ScriptResult,
+  ScriptStatementLine,
+  ScriptStop,
+  ScriptTransaction,
+} from './script/protocol.ts'

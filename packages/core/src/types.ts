@@ -65,6 +65,12 @@ export interface Capabilities {
    * the login may make, the New dialog asks the server when it opens.
    */
   create?: boolean
+  /**
+   * The SQL editor's Go runs all its statements on one session of their own, for a write viewer:
+   * MySQL, MariaDB and PostgreSQL. The API sets it: a driver offers it with `script()`. Elsewhere,
+   * and for a read viewer, each statement runs on a session of its own.
+   */
+  script?: boolean
 }
 
 /** What a schema-tree entry is: SQLite and MySQL have tables and views, PostgreSQL the rest too. */
@@ -263,16 +269,22 @@ export interface DatabaseList {
   databases: string[]
 }
 
-/** How many rows one statement may send back, and how long it may run. */
+/** How many rows one statement may send back, how long it may run, and how long a Go may run. */
 export interface Limits {
   /** Rows sent back at most; the rest are cut, and the result says so. */
   maxRows: number
   /** How long one statement may run, in milliseconds. */
   timeoutMs: number
+  /**
+   * How long one Go of the SQL editor may run, its statements together, in milliseconds: 5
+   * minutes when left out. The statement running then is stopped, and none after it runs.
+   * Optional, so that a host's own `Limits` written before Go had a time limit still fits.
+   */
+  scriptMs?: number
 }
 
 /** How a driver runs one statement: with the connection's access, inside the limits. */
-export interface QueryOptions extends Limits {
+export interface QueryOptions extends Omit<Limits, 'scriptMs'> {
   access: Access
   /** Aborting it stops the query on the server. */
   signal?: AbortSignal
@@ -322,6 +334,11 @@ export interface Driver {
    */
   schemas?(): Promise<string[]>
   /**
+   * The sql_mode a session starts with, as the server lists it (MySQL): where the SQL editor's
+   * statements end depends on two things in it, ANSI_QUOTES and NO_BACKSLASH_ESCAPES.
+   */
+  sqlMode?(): Promise<string>
+  /**
    * A driver for another of the server's databases, with the same login and settings. It connects
    * on first use; whoever asked for it closes it.
    */
@@ -336,6 +353,16 @@ export interface Driver {
    * database in the host's own process) doesn't.
    */
   readonly pgUrl?: string
+  /**
+   * A connection of its own for one Go of the SQL editor, open until its `end()`: its statements
+   * run on it in order, and what one sets, selects, locks or leaves open reaches those after it.
+   * It never goes back to a pool, and runs one statement a query whatever the URL asks. A write
+   * viewer's: it is not read-only. MySQL, MariaDB and PostgreSQL.
+   *
+   * `maxRows` caps what the server sends of a SELECT, and `timeoutMs` is the server's own limit
+   * on a statement where it has one, a backstop for the one `query()` keeps itself.
+   */
+  script?(options: { maxRows: number; timeoutMs: number }): Promise<ScriptSession>
   /**
    * A connection of its own for one import of an SQL file, open until its `end()`: what the file
    * sets, locks and leaves uncommitted stays on it from one statement to the next. MySQL and
@@ -366,6 +393,43 @@ export interface Session {
    * that ends the transaction is the last to run. A driver that can't tell leaves it out.
    */
   inTransaction?(): boolean
+}
+
+/** One Go's connection, from `Driver.script()`. */
+export interface ScriptSession {
+  /**
+   * The server's product, as `ServerInfo.product` names it: `PostgreSQL`, `MySQL`, `MariaDB`. What
+   * a statement that fails can have done to the transaction it ran in depends on it.
+   */
+  readonly product: string
+  /**
+   * One statement, sent as written, its rows read up to `maxRows` (and one more, to say they were
+   * cut). Past `timeoutMs`, or when `signal` aborts, it is stopped on the server: it rejects as
+   * stopped then, even when the server says it finished (a SLEEP that was killed answers 1).
+   * Nothing is sent once `signal` has aborted. A statement the server refused rejects with a
+   * QueryError, and leaves the session as it was; the connection failing, with a ConnectionError,
+   * after which the session can do nothing more.
+   */
+  query(
+    sql: string,
+    options: { maxRows: number; timeoutMs: number; signal?: AbortSignal },
+  ): Promise<ScriptAnswer>
+  /**
+   * Whether a transaction is open, as the server says now: a COMMIT or ROLLBACK at the end is sent
+   * only then. It rejects when the server can't be asked, the connection gone.
+   */
+  inTransaction(): Promise<boolean>
+  /** Closes the connection; what is still open on it, the server undoes. A second call does nothing. */
+  end(): Promise<void>
+}
+
+/** A statement's result in a Go, with what the server said of the session with its answer. */
+export interface ScriptAnswer extends QueryResult {
+  /**
+   * Whether a transaction is open after the statement, as the server said with its answer, which
+   * costs nothing to hear: absent where it said nothing of it.
+   */
+  inTransaction?: boolean
 }
 
 /**
@@ -646,6 +710,17 @@ export interface AuditEvent {
   import?: ImportAudit
   /** For `create`: which part of it. */
   create?: CreateAudit
+  /**
+   * For `query`: the Go of the SQL editor the statement was one of, by the id its browser gave
+   * it. Every statement of a Go has it, a read viewer's and SQLite's too (which run a statement
+   * a request, through `/api/query` with its `run`), and so does what the Go did at its end:
+   * `COMMIT -- left open by the run`, or `ROLLBACK -- stopped at statement 3` (or canceled, the
+   * browser left, the run's time limit, the tool closed), with an error only when it failed. What
+   * ended with nothing sent for it is a comment alone: `-- the browser left at statement 3, with
+   * no transaction open`; `-- the server rolled back the transaction begun at statement 1, at
+   * statement 4`; or that the connection went and what was kept is not known.
+   */
+  run?: string
 }
 
 /**

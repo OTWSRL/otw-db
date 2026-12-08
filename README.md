@@ -30,9 +30,13 @@ a window with the schema's tables in a sidebar, tabs for tables and SQL editors,
   server; a query's result as CSV or JSON. The INSERTs put the rows back as they were: bytes as
   bytes, the keys the rows had, the columns the database computes left to it, in strings that read
   the same whatever the session they're run in is set to.
-- **SQL editor:** completion of tables; ⌘↵ runs the statement at the cursor, ⇧⌘↵ them all, each
-  with its own result; errors point at their line and column; Cancel stops the query on the server.
-  Writes on a `production` connection ask first.
+- **SQL editor:** completion of tables, and a bar under the editor that says how many statements it
+  holds. **Run statement** (⌘↵) runs the one at the cursor; **Go** (⇧⌘↵) runs every statement in
+  order, whatever is selected, and stops at the first that fails. Each has a result tab named by
+  its number, first word and outcome ("2 UPDATE · 3 affected", "⚠ 3 failed"), those never run are
+  listed greyed, and a line says how many ran. Errors point at their line and column; Cancel stops
+  the statement on the server and runs no more. On a `production` connection a Go asks once, saying
+  how many of its statements look like writes. See [The SQL editor's Go](#the-sql-editors-go).
 - **Databases:** a PostgreSQL connection opens any of its server's databases its login may connect
   to. Click the database's name in the toolbar, or ⌘K, and type a few letters of another. On MySQL
   and MariaDB the server's databases are the sidebar's schemas: every one the login sees, empty ones
@@ -100,6 +104,64 @@ but the templates and those the login has no `CONNECT` on. Each opens with the s
 and tag, on a pool of its own that opens on first use; the eight used last stay open.
 `DATABASES=one` pins a connection to the URL's database, for a login with more privileges than the
 tool should show. MySQL needs none of this: its databases are the schemas of one connection.
+
+## The SQL editor's Go
+
+**Go** runs every statement in the editor, in order, and stops at the first that fails. For a
+`write` viewer on MySQL, MariaDB and PostgreSQL the server runs them all on one session of their
+own, as a `mysql` or `psql` client would: a `USE` or `SET search_path`, a `SET @x`, a temporary
+table, `LOCK TABLES` and a transaction reach the statements after them.
+
+- **At the end** the session is closed, so nothing of it reaches the next Go or anyone else's
+  request. A transaction still open after the last statement is committed, and the results say so
+  ("The statements left a transaction open: committed."), also one that `SET autocommit = 0`
+  opened. After a failure, a Cancel, the run's time limit or the browser leaving (the tab closed,
+  the editor closed, the network gone) it is rolled back instead, since the statements didn't all
+  run, and the results say which statements that is.
+- **What the server did itself** is said as such. A deadlock on MySQL and MariaDB rolls the
+  transaction back as its statement fails: "The server rolled back the transaction when statement
+  4 failed: statements 1 to 3 are not kept." A `COMMIT` the server refuses at the end (a
+  PostgreSQL constraint checked at commit, a cluster's conflict) rolls it back too, and the
+  results say why. Where nobody can know (the connection went with a transaction open, or a
+  `CALL` failed and the transaction was gone after it) they say only that it is not known.
+- **Cancel** stops the statement that runs on the server (MySQL's `KILL QUERY`, PostgreSQL's
+  cancel request) and runs none after it. So does the browser leaving. A statement that doesn't
+  stop is stopped all the same: past a grace, MySQL's connection is closed under it; PostgreSQL's
+  statement is canceled from another connection (`pg_cancel_backend`, for a proxy that drops
+  cancel requests, as Neon's does), and if it still runs, its session is ended
+  (`pg_terminate_backend`) and its connection closed. A Go ends then whatever its statements set
+  (a pg_dump file starts with `SET statement_timeout = 0`), and says what it kept is not known.
+- **Connections:** each Go has a connection of its own, never one of PostgreSQL's pool of three,
+  which the grid and the sidebar keep. A viewer runs 2 Go runs at once on a connection, and a
+  connection 6, of all its viewers; more are refused, before their statements are read.
+- **Limits:** 1,000 statements and 4 MiB a Go (Import SQL is for more); each statement its 30
+  seconds (`limits.timeoutMs`); the whole run 5 minutes (`limits.scriptMs`), after which the
+  statement that runs is stopped and none after it starts. A result keeps up to 1,000 rows
+  (`limits.maxRows`), and a run ten times that: past it a result keeps its count, not its rows.
+  A run a statement at a time (below) keeps the same in the browser.
+- **`COPY … FROM STDIN` and `COPY … TO STDOUT`** (a pasted pg_dump file's data) fail, and say
+  to use psql, or Back up and restore: the editor has no rows to send and reads none.
+- **Read viewers** run a Go a statement at a time, each on a session of its own, as before: read
+  access checks each statement's text, and a session shared with the one before it could read
+  them otherwise (`SET NAMES gbk`, a `USE`). **SQLite** runs a Go a statement at a time too.
+- **MySQL and MariaDB** text is split as MySQL reads it: a backslash escapes in strings, backticks
+  quote names, `#` and `-- ` start comments, `/*! … */` is code (`/*M! … */` on MariaDB), and
+  `DELIMITER` keeps a procedure's or a trigger's `BEGIN … END` whole, as in the `mysql` client.
+  It is split under the `sql_mode` a session starts with (`ANSI_QUOTES`, `NO_BACKSLASH_ESCAPES`):
+  a Go that changes either partway is still split as it began.
+- **Production:** one question for the whole Go, which lists the statements that look like
+  writes, MySQL's own among them (`REPLACE`, `RENAME`, `LOAD DATA`, `OPTIMIZE`, `FLUSH`, `KILL`,
+  `SET GLOBAL`, `XA`, replication). It's a help to confirm, never a guard.
+- **Audit:** each statement is an event of `action: 'query'` with the Go's id as `run`, a read
+  viewer's and SQLite's too (`/api/query` takes it as `run`), and so is what the Go did at its
+  end: `COMMIT -- left open by the run`, or a `ROLLBACK` that says where and why it stopped
+  (`-- stopped at statement 3`, canceled, the browser left, the time limit), each with its error
+  only when it failed. What the server did with no statement sent for it is a comment of its
+  own: `-- the server rolled back the transaction begun at statement 1, at statement 4`, or that
+  the connection went and what was kept is not known.
+
+A Go is not a console: its session ends with it, so a `USE`, a variable or a transaction doesn't
+reach the next Go.
 
 ## Backups
 
@@ -437,10 +499,11 @@ on the database server: a new import waits until it has ended, and says so.
 **What it gives a `write` viewer** that the SQL editor doesn't:
 
 - statements of up to 30 minutes, where the editor's have 30 seconds (`limits.timeoutMs`);
-- a session that lasts: the editor runs each statement on a connection closed after it, and an
-  import's connection keeps what a file sets, the locks it takes (`LOCK TABLES`, `GET_LOCK`) and
-  a transaction it leaves open for as long as the import is open. That's 5 minutes after the
-  last request for it at most, and 2 minutes after a statement fails.
+- files of any length, where a Go runs 1,000 statements and 4 MiB at most;
+- a session that lasts: a Go's session ends with the Go, and an import's connection keeps what a
+  file sets, the locks it takes (`LOCK TABLES`, `GET_LOCK`) and a transaction it leaves open for
+  as long as the import is open. That's 5 minutes after the last request for it at most, and 2
+  minutes after a statement fails.
 
 Whoever may write to a connection may import into it. The login's grants are still the real
 boundary: a file can do what the login may, in every database it may.
@@ -600,8 +663,8 @@ What it sends of the password:
 
 Done lists each statement as ran, refused, not run or in doubt. Where `CREATE USER` was refused,
 nothing was made and the form comes back. Where it ran and a later statement didn't, those that
-didn't run can open in a SQL editor, never `CREATE USER` itself. The editor runs each statement
-on a connection of its own, without the run's `NO_AUTO_CREATE_USER`: on MariaDB, Done says that
+didn't run can open in a SQL editor, never `CREATE USER` itself. The editor runs them on a
+session of its own, without the run's `NO_AUTO_CREATE_USER`: on MariaDB, Done says that
 where the server's `sql_mode` lacks it, a `GRANT` to a login that is gone by then makes it again
 with no password. While the statements run and while Done shows the password, leaving the page
 asks first, and the browser's Back is held where the browser lets a page hold it (the

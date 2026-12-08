@@ -132,6 +132,23 @@ describe.each([
     }
   })
 
+  it('says the sql_mode a session starts with, as the SQL editor’s statements are read under it', async () => {
+    const driver = mysqlDriver(urlOf(key))
+    // A session of its own, as a Go's is: the shared server's mode isn't changed here, since
+    // other files run on it meanwhile.
+    const fresh = await mysql.createConnection({ uri: urlOf(key).replace(/^mariadb:/, 'mysql:') })
+    try {
+      const [[row]] = (await fresh.query('SELECT @@SESSION.sql_mode AS mode')) as unknown as [
+        { mode: string }[],
+      ]
+      expect(row!.mode).toMatch(/STRICT_TRANS_TABLES/)
+      expect(await driver.sqlMode!()).toBe(row!.mode)
+    } finally {
+      await fresh.end()
+      await driver.close()
+    }
+  })
+
   describe('opened from a URL that asks for several statements in one query', () => {
     const ASKED = [
       'multipleStatements=true',

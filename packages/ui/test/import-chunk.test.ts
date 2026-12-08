@@ -2,11 +2,13 @@ import { describe, expect, it } from 'vitest'
 import { reached, sources } from './sources.ts'
 
 /*
- * The Import SQL dialog and all that reads, splits, checks and sends a file are one file of the
- * built app, fetched when the dialog first opens. That holds only while nothing in the first
- * script takes their code with a plain import, and they take nothing of the SQL editor's
- * (CodeMirror): either would move code between the files, or make a fourth. The build is not
- * run here; the imports the source writes are read instead. The browser tests count the scripts.
+ * The Import SQL dialog and all that reads, checks and sends a file are one file of the built
+ * app, fetched when the dialog first opens. That holds only while nothing in the first script
+ * takes their code with a plain import, and they take nothing of the SQL editor's (CodeMirror):
+ * either would move code between the files. The splitter is shared with the SQL editor, which
+ * cuts MySQL's statements with it: the build puts it in a small file of its own, fetched with
+ * whichever of the two comes first. The build is not run here; the imports the source writes are
+ * read instead. The browser tests count the scripts.
  */
 
 const DIALOG = 'workspace/ImportDialog.tsx'
@@ -40,11 +42,12 @@ describe('the import dialog’s code', () => {
     expect(files.filter((name) => sources.get(name)!.onDemand.length > 0)).toEqual([])
   })
 
-  it('reaches the first script by no plain import: only its own files take its code', () => {
+  it('reaches the first script by no plain import: only its own files take its code, and the editor its splitter', () => {
     const takers = [...sources]
       .filter(([name, imports]) => !isOwn(name) && imports.files.some(isOwn))
-      .map(([name]) => name)
-    expect(takers).toEqual([])
+      .map(([name, imports]) => [name, imports.files.filter(isOwn)])
+    expect(takers).toEqual([['split.ts', ['import/lex.ts']]])
+    expect(reached('main.tsx').has('split.ts')).toBe(false)
   })
 
   it('is fetched in one place, when the dialog is first opened', () => {

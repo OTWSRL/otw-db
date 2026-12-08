@@ -1465,7 +1465,7 @@ async function startingMode(api: Api, connection: string, signal: AbortSignal): 
       connection,
       'SELECT @@GLOBAL.sql_mode',
       `import-mode-${Date.now().toString(36)}-${(asked++).toString(36)}`,
-      signal,
+      { signal },
     )
     return splitModeOf(answer.rows[0]?.[0] ?? '')
   } catch {

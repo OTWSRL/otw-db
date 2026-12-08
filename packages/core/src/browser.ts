@@ -55,3 +55,14 @@ export type {
   ImportStatus,
   ImportStoppedLine,
 } from './import/protocol.ts'
+export type {
+  ScriptBeatLine,
+  ScriptEndLine,
+  ScriptError,
+  ScriptLine,
+  ScriptRequest,
+  ScriptResult,
+  ScriptStatementLine,
+  ScriptStop,
+  ScriptTransaction,
+} from './script/protocol.ts'

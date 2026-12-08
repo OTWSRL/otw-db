@@ -17,9 +17,11 @@ import type {
   Viewer,
 } from './types.ts'
 import { ROUTES } from './routes.ts'
+import { SCRIPT_MAX_BYTES } from './script/protocol.ts'
 import type * as BackupApi from './backup/api.ts'
 import type * as CreateApi from './create/api.ts'
 import type * as ImportApi from './import/api.ts'
+import type * as ScriptApi from './script/api.ts'
 import { renderAsset, renderIndex, type UiAssets } from './ui.ts'
 
 /** What `createDbAdmin` needs: who may use the tool, the databases it may open, its limits. */
@@ -35,7 +37,10 @@ export interface DbAdminOptions {
   connections: readonly ConnectionConfig[]
   /** Receives every statement run. Defaults to one JSON line on stdout; `false` turns it off. */
   audit?: ((event: AuditEvent) => void | Promise<void>) | false
-  /** Defaults: 1,000 rows and 30 seconds per statement. */
+  /**
+   * Defaults: 1,000 rows and 30 seconds per statement, and 5 minutes for all of a Go of the SQL
+   * editor (`scriptMs`, a whole number of milliseconds from 1 to 2,147,483,647).
+   */
   limits?: Partial<Limits>
   /**
    * Origins allowed besides the request's own host, for a proxy that changes the Host header.
@@ -113,10 +118,19 @@ export interface DbAdmin {
   close(): Promise<void>
 }
 
-/** The limits when the options set none: 1,000 rows and 30 seconds per statement. */
-export const DEFAULT_LIMITS: Limits = { maxRows: 1_000, timeoutMs: 30_000 }
+/**
+ * The limits when the options set none: 1,000 rows and 30 seconds per statement, and 5 minutes
+ * for a Go of the SQL editor.
+ */
+export const DEFAULT_LIMITS: Required<Limits> = {
+  maxRows: 1_000,
+  timeoutMs: 30_000,
+  scriptMs: 300_000,
+}
 const MAX_PAGE = 1_000
 const MAX_BODY = 1_048_576
+/** A Go's body at most: its statements' bytes twice over, as JSON may write each one, and more. */
+const SCRIPT_BODY = SCRIPT_MAX_BYTES * 2 + 65_536
 const NAME = /^[a-z0-9]+(?:-[a-z0-9]+)*$/
 const QUERY_ID = /^[A-Za-z0-9_-]{1,64}$/
 const MAX_FILTERS = 20
@@ -177,7 +191,7 @@ export function createDbAdmin(options: DbAdminOptions): DbAdmin {
     driverKind(connection.url, `Connection "${connection.name}"`)
     connections.set(connection.name, connection)
   }
-  const limits = { ...DEFAULT_LIMITS, ...options.limits }
+  const limits = limitsOf(options.limits)
   const audit = options.audit === false ? undefined : (options.audit ?? logAudit)
   const drivers = new Map<string, Driver>()
   /** Each connection's other databases' drivers, the one used last at the end. */
@@ -213,6 +227,13 @@ export function createDbAdmin(options: DbAdminOptions): DbAdmin {
     owner,
   })
 
+  // Loaded on the first Go of the SQL editor, and never by a host whose viewers press none.
+  let scriptApi: Promise<typeof ScriptApi> | undefined
+  /** The Go's module once loaded, for what must be known at once: which drivers its runs are on. */
+  let scriptModule: typeof ScriptApi | undefined
+  const scripts = () =>
+    (scriptApi ??= import('./script/api.ts').then((loaded) => (scriptModule = loaded)))
+
   // Loaded on the first request about a create, and never by a host whose viewers make nothing.
   let createApi: Promise<typeof CreateApi> | undefined
   const creates = () => (createApi ??= import('./create/api.ts'))
@@ -235,7 +256,9 @@ export function createDbAdmin(options: DbAdminOptions): DbAdmin {
 
   /**
    * The driver for one of the connection's other databases. The 8 used last stay open; opening a
-   * ninth closes the one used longest ago, so a viewer can't keep pools open without end.
+   * ninth closes the one used longest ago, so a viewer can't keep pools open without end. One a Go
+   * runs on is passed over: closing it would cut the run's connection with its statement still
+   * running on the server. A connection's Go runs are fewer than 8, so another is always there.
    */
   function driverAt(connection: ConnectionConfig, database: string): Driver {
     let open = others.get(connection.name)
@@ -244,11 +267,13 @@ export function createDbAdmin(options: DbAdminOptions): DbAdmin {
     if (found) open.delete(database)
     else found = driver(connection).withDatabase!(database)
     open.set(database, found)
-    if (open.size > MAX_DATABASES) {
-      const [oldest, evicted] = open.entries().next().value!
-      open.delete(oldest)
+    while (open.size > MAX_DATABASES) {
+      const oldest = [...open].find(([, kept]) => kept !== found && !scriptModule?.holds(kept))
+      if (!oldest) break
+      const [name, evicted] = oldest
+      open.delete(name)
       evicted.close().catch((error: unknown) => {
-        console.error(`otw-db: could not close database "${oldest}" of "${connection.name}"`, error)
+        console.error(`otw-db: could not close database "${name}" of "${connection.name}"`, error)
       })
     }
     return found
@@ -357,6 +382,7 @@ export function createDbAdmin(options: DbAdminOptions): DbAdmin {
               backup: typeof opened.session === 'function',
               import: typeof opened.importer === 'function',
               create: typeof opened.importer === 'function',
+              script: typeof opened.script === 'function',
             }
           } catch (error) {
             if (!(error instanceof DbAdminError)) throw error
@@ -364,7 +390,12 @@ export function createDbAdmin(options: DbAdminOptions): DbAdmin {
           const label = connection.label ?? connection.name
           const tag = connection.tag ?? null
           const warning = connection.warning ?? null
-          return [{ name: connection.name, label, tag, warning, kind, access, capabilities }]
+          // The row limit too, which the SQL editor keeps ten times of in a Go a statement at a
+          // time, as a Go on one session keeps on the server.
+          const { maxRows } = limits
+          return [
+            { name: connection.name, label, tag, warning, kind, access, capabilities, maxRows },
+          ]
         })
         return { connections: visible }
       },
@@ -391,9 +422,17 @@ export function createDbAdmin(options: DbAdminOptions): DbAdmin {
           params.get('connection'),
           params.get('database'),
         )
-        if (typeof db.schemas !== 'function') return { tables: await db.tables() }
-        const [tables, schemas] = await Promise.all([db.tables(), schemasShown(connection, db)])
-        return { tables, schemas }
+        // The sql_mode a session starts with, for the SQL editor to cut statements as MySQL does.
+        const [tables, schemas, sqlMode] = await Promise.all([
+          db.tables(),
+          typeof db.schemas === 'function' ? schemasShown(connection, db) : undefined,
+          db.sqlMode?.(),
+        ])
+        return {
+          tables,
+          ...(schemas === undefined ? {} : { schemas }),
+          ...(sqlMode === undefined ? {} : { sqlMode }),
+        }
       },
     },
     {
@@ -515,6 +554,9 @@ export function createDbAdmin(options: DbAdminOptions): DbAdmin {
             ? limits.maxRows
             : count(body.maxRows, 'maxRows', 1, limits.maxRows)
         const queryId = body.queryId === undefined ? undefined : id(body.queryId)
+        // The Go it is one of, where the editor runs a Go a statement at a time (a read viewer's,
+        // SQLite's): its statements are logged with its id, as a Go's on a session of its own.
+        const run = body.run === undefined ? undefined : id(body.run, 'run')
         const controller = new AbortController()
         // The browser leaving stops the query too.
         const stop = () => controller.abort()
@@ -541,6 +583,7 @@ export function createDbAdmin(options: DbAdminOptions): DbAdmin {
             statement: sql,
             durationMs: result.durationMs,
             rows: result.affectedRows ?? result.rows.length,
+            ...(run ? { run } : {}),
           })
           return result
         } catch (error) {
@@ -552,12 +595,29 @@ export function createDbAdmin(options: DbAdminOptions): DbAdmin {
             statement: sql,
             durationMs: Math.round(performance.now() - started),
             error: (error as Error).message,
+            ...(run ? { run } : {}),
           })
           throw error
         } finally {
           request.signal.removeEventListener('abort', stop)
           if (queryId) running.delete(queryId)
         }
+      },
+    },
+    {
+      method: 'POST',
+      path: '/api/script',
+      async run(request, viewer) {
+        // Which connection and database come in the address: a run's place is taken before its
+        // statements, up to 8 MB of them, are read.
+        const params = new URL(request.url).searchParams
+        const target = await reach(viewer, params.get('connection'), params.get('database'))
+        // With the request's signal: a run whose browser has gone is stopped and rolled back.
+        return (await scripts()).script(
+          { ...target, viewer, record, limits, running, owner },
+          () => json(request, SCRIPT_BODY),
+          request.signal,
+        )
       },
     },
     {
@@ -860,9 +920,10 @@ export function createDbAdmin(options: DbAdminOptions): DbAdmin {
       return reply(404, { error: { code: 'not-found', message: 'Not found.' } })
     },
     async close() {
-      // Its imports first: each is stopped, rolled back and logged as closed. A driver closed
-      // under one would cut its connection with none of that.
+      // Its imports and Go runs first: each is stopped, rolled back and logged as closed. A
+      // driver closed under one would cut its connection with none of that.
       if (importApi) await (await importApi).close(owner)
+      if (scriptApi) await (await scriptApi).close(owner)
       const open = [...drivers.values(), ...[...others.values()].flatMap((o) => [...o.values()])]
       drivers.clear()
       others.clear()
@@ -897,6 +958,22 @@ function pathMatches(pattern: string, path: string): boolean {
 async function defaultUi(): Promise<UiAssets> {
   const { assets } = (await import('@otwdesign/db-ui')) as { assets: UiAssets }
   return assets
+}
+
+/** The host's limits, with the defaults for those it leaves out. */
+function limitsOf(given: Partial<Limits> = {}): Required<Limits> {
+  const limits = {
+    ...DEFAULT_LIMITS,
+    ...given,
+    scriptMs: given.scriptMs ?? DEFAULT_LIMITS.scriptMs,
+  }
+  const { scriptMs } = limits
+  if (!Number.isSafeInteger(scriptMs) || scriptMs < 1 || scriptMs > LONGEST_MS) {
+    throw new Error(
+      `limits.scriptMs is a whole number from 1 to ${LONGEST_MS}, not ${String(scriptMs)}.`,
+    )
+  }
+  return limits
 }
 
 /** The host's settings for imports, with the defaults for those it leaves out. */
@@ -976,7 +1053,7 @@ function sameOrigin(request: Request, origins: readonly string[]): boolean {
   return hosts.includes(host)
 }
 
-async function json(request: Request): Promise<Record<string, unknown>> {
+async function json(request: Request, max = MAX_BODY): Promise<Record<string, unknown>> {
   if (!request.headers.get('content-type')?.toLowerCase().startsWith('application/json')) {
     throw new DbAdminError(
       'Send JSON, with Content-Type: application/json.',
@@ -984,7 +1061,7 @@ async function json(request: Request): Promise<Record<string, unknown>> {
       'unsupported-media-type',
     )
   }
-  const body = await readText(request, MAX_BODY, 'The request')
+  const body = await readText(request, max, 'The request')
   let parsed: unknown
   try {
     parsed = JSON.parse(body)
@@ -1015,9 +1092,9 @@ function count(value: unknown, field: string, min: number, max: number): number 
   return value
 }
 
-function id(value: unknown): string {
+function id(value: unknown, name = 'queryId'): string {
   if (typeof value !== 'string' || !QUERY_ID.test(value)) {
-    throw new DbAdminError('"queryId" is up to 64 letters, digits, - and _.', 400, 'bad-request')
+    throw new DbAdminError(`"${name}" is up to 64 letters, digits, - and _.`, 400, 'bad-request')
   }
   return value
 }

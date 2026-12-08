@@ -2095,10 +2095,11 @@ describe.each([
 
     it('says goodbye, so the server counts no connection of its own as gone without one', async () => {
       // The count is the whole server's, and the other test files drop connections on it at
-      // times. One of theirs can fall into a try; a connection of an import's that went without
-      // its goodbye is counted in every one.
+      // times, the Go's in bursts. One of theirs can fall into a try, so tries go on for a while;
+      // a connection of an import's that went without its goodbye is counted in every one.
       let quiet = false
-      for (let tries = 0; tries < 5 && !quiet; tries++) {
+      const until = performance.now() + 10_000
+      for (let tries = 0; !quiet && (tries < 5 || performance.now() < until); tries++) {
         const before = await aborted()
         const importer = await open()
         ran(await importer.run('START TRANSACTION', LIMIT))

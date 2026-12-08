@@ -56,4 +56,28 @@ What else it adds for a host:
 A MySQL connection runs one statement a query, whatever its URL says: `?multipleStatements=true`
 has no effect, in the SQL editor too.
 
+## The SQL editor's Go
+
+A `write` viewer's Go runs all the editor's statements on one connection of their own, closed at
+the end: what is open after the last statement is committed, and rolled back after a failure, a
+Cancel or the browser leaving. `POST /api/script?connection=…` (and `&database=…`) takes them
+as `{ statements, scriptId }` and answers a line of JSON for each (`ScriptLine`), then one for
+the end, which says what became of the transaction and who ended it (`by`, `since`).
+
+- **Limits:** `limits.scriptMs` (5 minutes when left out, a whole number from 1 to
+  2,147,483,647) is how long a whole Go may run, beside `limits.timeoutMs` for each statement.
+  It is optional in `Limits`, so a `Limits` of your own written before it still fits. A Go takes
+  1,000 statements and 4 MiB at most. A viewer has 2 runs at once on a connection and a
+  connection 6, in the whole process (409 `script-limit`, before the body is read).
+- **Capability:** `capabilities.script` is true where the driver has `script()`, as the MySQL
+  and PostgreSQL drivers do, each opening a connection of its own for the run. A driver of your
+  own offers it by having one (`ScriptSession`); without, a Go runs a statement at a time through
+  `/api/query`, as it does for read viewers. `/api/connections` lists each connection's
+  `maxRows`, which the editor keeps ten times of in such a run.
+- **Audit:** a Go's statements are `query` events with the Go's id as `run` (`/api/query` takes
+  one as `run` too), and so is what it did at its end: `COMMIT -- left open by the run`, or
+  `ROLLBACK -- stopped at statement 3`; what the server did itself is a comment of its own.
+- **`/api/tables`** also answers `sqlMode` on MySQL and MariaDB, the `sql_mode` a session starts
+  with, which the editor splits statements under (`Driver.sqlMode()`).
+
 The whole guide: [github.com/OTWSRL/otw-db](https://github.com/OTWSRL/otw-db#readme).

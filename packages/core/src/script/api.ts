@@ -82,12 +82,12 @@ export function holds(db: Driver): boolean {
  * Runs a Go, answering its lines as it goes. Everything refused is refused before the first, and
  * a place is taken for the run before `read` is asked for its body, up to 8 MB: a viewer who
  * sends more at once than a run takes is refused without each of them being read.
- * `signal` is the request's: its abort is the browser leaving.
+ * The request's signal aborting is the browser leaving.
  */
 export async function script(
   context: ScriptContext,
   read: () => Promise<Record<string, unknown>>,
-  signal: AbortSignal,
+  request: Request,
 ): Promise<Response> {
   if (context.access !== 'write') {
     throw new DbAdminError(
@@ -110,7 +110,7 @@ export async function script(
     if (context.running.has(scriptId)) {
       throw new DbAdminError(`Query "${scriptId}" is already running.`, 409, 'query-running')
     }
-    run = new Run(context, scriptId, statements, signal, release)
+    run = new Run(context, scriptId, statements, request, release)
     await run.open()
   } catch (error) {
     run?.forget()
@@ -223,7 +223,12 @@ class Run {
   readonly #context: ScriptContext
   readonly #id: string
   readonly #statements: readonly string[]
-  readonly #request: AbortSignal
+  /**
+   * Held for as long as the run is, not only its signal. On Node 22 and 24 a request's signal
+   * follows the host's through a controller only the request holds: the request collected, the
+   * browser leaving would never reach the run, which goes on long after its answer began.
+   */
+  readonly #request: Request
   /** What Cancel aborts. */
   readonly #cancel = new AbortController()
   /** What stops the statement that runs, whatever the reason. */
@@ -250,7 +255,7 @@ class Run {
     context: ScriptContext,
     id: string,
     statements: readonly string[],
-    request: AbortSignal,
+    request: Request,
     release: () => void,
   ) {
     this.owner = context.owner
@@ -262,8 +267,8 @@ class Run {
     context.running.set(id, { viewer: context.viewer.id, controller: this.#cancel })
     runs.add(this)
     this.#cancel.signal.addEventListener('abort', () => this.#stopFor('canceled'), { once: true })
-    if (request.aborted) this.#stopFor('left')
-    else request.addEventListener('abort', this.#left, { once: true })
+    if (request.signal.aborted) this.#stopFor('left')
+    else request.signal.addEventListener('abort', this.#left, { once: true })
   }
 
   readonly #left = () => this.#stopFor('left')
@@ -296,7 +301,7 @@ class Run {
   /** Lets go of everything that names the run. */
   forget(): void {
     this.#context.running.delete(this.#id)
-    this.#request.removeEventListener('abort', this.#left)
+    this.#request.signal.removeEventListener('abort', this.#left)
     runs.delete(this)
     this.#release()
   }

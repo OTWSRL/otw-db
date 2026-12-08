@@ -3,6 +3,8 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import net from 'node:net'
 import { DatabaseSync } from 'node:sqlite'
+import v8 from 'node:v8'
+import vm from 'node:vm'
 import mysql from 'mysql2/promise'
 import pg from 'pg'
 import {
@@ -218,6 +220,19 @@ async function go(admin: DbAdmin, statements: string[], extra: Record<string, un
 
 let ids = 0
 const id = () => `s${process.pid}x${(ids += 1)}`
+
+/**
+ * Collects what nothing holds any more, as Node does in its own time while a Go runs: the request
+ * a Go's answer began with among it, once the handler has answered.
+ */
+async function collectGarbage(): Promise<void> {
+  v8.setFlagsFromString('--expose_gc')
+  const gc = vm.runInNewContext('gc') as () => void
+  for (let round = 0; round < 5; round += 1) {
+    gc()
+    await new Promise((resolve) => setTimeout(resolve, 20))
+  }
+}
 
 describe.each(SERVERS)('a Go on $name', (server) => {
   let root: Root
@@ -615,7 +630,11 @@ describe.each(SERVERS)('a Go on $name', (server) => {
     })
   })
 
-  it.each(['the request is aborted', 'the answer is no longer read'])(
+  it.each([
+    'the request is aborted',
+    'the request is aborted once nothing else holds it',
+    'the answer is no longer read',
+  ])(
     'stops when the browser leaves (%s): its statement is stopped, its transaction rolled back, its connection closed',
     async (how) => {
       const admin = tool()
@@ -644,8 +663,11 @@ describe.each(SERVERS)('a Go on $name', (server) => {
       )
       const backend = (started.lines[0] as ScriptStatementLine).result!.rows[0]![0]
       await new Promise((resolve) => setTimeout(resolve, 300))
-      if (how === 'the request is aborted') leaving.abort()
-      else started.leave()
+      if (how === 'the answer is no longer read') started.leave()
+      else {
+        if (how === 'the request is aborted once nothing else holds it') await collectGarbage()
+        leaving.abort()
+      }
       await vi.waitFor(
         () =>
           expect(events.some((e) => e.run === scriptId && /browser left/.test(e.statement))).toBe(
@@ -1134,6 +1156,10 @@ describe('a Go on PostgreSQL that a cancel request can’t stop', () => {
       ).rows[0].count,
     )
 
+  /** That no session runs `like` any more: one hung up on takes the server a moment to see go. */
+  const goneFromServer = (like: string) =>
+    vi.waitFor(async () => expect(await onServer(like)).toBe(0), { timeout: 5_000 })
+
   const statementsOf = (started: Started) =>
     started.lines.filter((l): l is ScriptStatementLine => l.type === 'statement')
 
@@ -1158,7 +1184,7 @@ describe('a Go on PostgreSQL that a cancel request can’t stop', () => {
     expect(statements.map((l) => l.index)).toEqual([1, 2])
     expect(statements[1]!.error).toMatchObject({ code: 'canceled' })
     expect(started.lines.at(-1)).toMatchObject({ type: 'end', why: 'canceled', stoppedAt: 2 })
-    expect(await onServer('SELECT pg_sleep(40)')).toBe(0)
+    await goneFromServer('SELECT pg_sleep(40)')
     const closing = performance.now()
     await admin.close()
     expect(performance.now() - closing).toBeLessThan(3_000)
@@ -1173,12 +1199,7 @@ describe('a Go on PostgreSQL that a cancel request can’t stop', () => {
       message: 'The statement ran past its 3000 ms limit and was stopped.',
     })
     expect(timed.end).toMatchObject({ why: 'failed', stoppedAt: 2 })
-    // Its session hung up, the server takes a moment to see it go.
-    const gone = () =>
-      vi.waitFor(async () => expect(await onServer('%pg_sleep(%infinity%')).toBe(0), {
-        timeout: 5_000,
-      })
-    await gone()
+    await goneFromServer('%pg_sleep(%infinity%')
 
     const closed = tool({ timeoutMs: 600_000 })
     const started = start(closed, {
@@ -1194,7 +1215,7 @@ describe('a Go on PostgreSQL that a cancel request can’t stop', () => {
     expect(performance.now() - closing).toBeLessThan(8_000)
     await started.done
     expect(started.lines.at(-1)).toMatchObject({ type: 'end', why: 'closed' })
-    await gone()
+    await goneFromServer('%pg_sleep(%infinity%')
   })
 
   it('ends the server’s session when the statement catches the cancel too, and says what is kept is not known', async () => {

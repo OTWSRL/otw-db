@@ -612,11 +612,11 @@ export function createDbAdmin(options: DbAdminOptions): DbAdmin {
         // statements, up to 8 MB of them, are read.
         const params = new URL(request.url).searchParams
         const target = await reach(viewer, params.get('connection'), params.get('database'))
-        // With the request's signal: a run whose browser has gone is stopped and rolled back.
+        // With the request: a run whose browser has gone is stopped and rolled back.
         return (await scripts()).script(
           { ...target, viewer, record, limits, running, owner },
           () => json(request, SCRIPT_BODY),
-          request.signal,
+          request,
         )
       },
     },

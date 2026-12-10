@@ -80,4 +80,25 @@ the end, which says what became of the transaction and who ended it (`by`, `sinc
 - **`/api/tables`** also answers `sqlMode` on MySQL and MariaDB, the `sql_mode` a session starts
   with, which the editor splits statements under (`Driver.sqlMode()`).
 
+## Drop and Empty
+
+On MySQL and MariaDB a write viewer drops a table, a view or a database, or empties a table, from
+the sidebar's ⋯ menus. `GET /api/drop-options` answers what the menus offer (`DropOptions`) and,
+with `facts=1`, what the dialog shows (`DropFacts`); `POST /api/drop` answers a dry run's
+statement and plan (`DropPlan`), or, with the plan and `confirm`, the name typed, its run
+(`DropDone`). The statement runs on an import's connection of its own, with
+`imports.statementTimeoutMs` as its limit, and for a `DROP` or `TRUNCATE` a `lock_wait_timeout` of
+10 seconds; two drops run at once on a connection (409 `drop-limit`), dry runs aside. The plan is
+the statement's and what it names as the server has it, so a table swapped under its name, or a
+database that holds more, since the dry run is 409 `plan-changed`. `DropFacts` gives a table's
+`engine` and whether it is `transactional` (InnoDB), as Delete every row is all or nothing only
+there.
+
+- **Capability:** `capabilities.drop` is true where the driver has `importer()`, as for `create`.
+- **Audit:** `AuditEvent.action` can be `drop`, for emptying too, with `drop` (`DropAudit`): its
+  `start` with the statement before it is sent, its `end` with the outcome. After an emptying on
+  MySQL 8.0.24 or later, each `ANALYZE NO_WRITE_TO_BINLOG TABLE` (the table's, and those of the
+  tables its cascade reached) is logged as a start and an end of its own, with `analyze: true`. A
+  `switch` over every action needs the new case.
+
 The whole guide: [github.com/OTWSRL/otw-db](https://github.com/OTWSRL/otw-db#readme).

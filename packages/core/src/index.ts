@@ -52,6 +52,24 @@ export type {
   CreateTable,
   CreateUser,
 } from './create/protocol.ts'
+// Types only: a drop's code loads on the first drop request.
+export type {
+  DropChoice,
+  DropDone,
+  DropFacts,
+  DropItem,
+  DropKind,
+  DropLeft,
+  DropName,
+  DropNote,
+  DropOptions,
+  DropOutcome,
+  DropPlan,
+  DropRequest,
+  DropRows,
+  DropState,
+  DropWhat,
+} from './drop/protocol.ts'
 // Types only: an import's code loads on the first import, and what the browser shares of it is
 // `@otwdesign/db-core/import`.
 export type {

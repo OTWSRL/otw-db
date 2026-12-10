@@ -3,7 +3,10 @@ import type { ExportFormat } from '../api.ts'
 
 const LABELS: Record<ExportFormat, string> = { csv: 'CSV', json: 'JSON', sql: 'SQL INSERTs' }
 
-/** An "Export" button with a menu of formats; Escape or a click elsewhere closes it. */
+/**
+ * An "Export" button with a menu of formats; Escape or a click elsewhere closes it. Escape closes
+ * the menu alone, not a dialog it stands in, and hands the focus back to the button.
+ */
 export function ExportMenu({
   formats,
   onExport,
@@ -13,6 +16,7 @@ export function ExportMenu({
 }) {
   const [open, setOpen] = useState(false)
   const box = useRef<HTMLDivElement>(null)
+  const button = useRef<HTMLButtonElement>(null)
   useEffect(() => {
     if (!open) return
     // The event's path, not its target: from inside a shadow root, a listener on the window gets
@@ -28,9 +32,15 @@ export function ExportMenu({
     <div
       style={{ position: 'relative' }}
       ref={box}
-      onKeyDown={(e) => e.key === 'Escape' && setOpen(false)}
+      onKeyDown={(e) => {
+        if (e.key !== 'Escape' || !open) return
+        e.stopPropagation()
+        setOpen(false)
+        button.current?.focus()
+      }}
     >
       <button
+        ref={button}
         type="button"
         className="button"
         aria-haspopup="menu"

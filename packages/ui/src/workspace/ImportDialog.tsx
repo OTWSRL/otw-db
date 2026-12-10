@@ -2,7 +2,7 @@ import { useEffect, useEffectEvent, useRef, useState, type KeyboardEvent } from 
 import type { ImportLimits, ImportOptions, ImportStarted } from '@otwdesign/db-core/import'
 import { ApiError, type Api, type Connection } from '../api.ts'
 import { checkImport, type ImportCheck, type Refusal, type TableCount } from '../import/check.ts'
-import { shown } from '../import/clean.ts'
+import { shown } from '../clean.ts'
 import { STATEMENT_KINDS, type StatementKind } from '../import/head.ts'
 import type { SplitMode } from '../import/lex.ts'
 import {

@@ -21,6 +21,10 @@ const CLERK = { name: 'clerk', password: 'e2e-clerk' }
 // alone, and sees `depot`.
 const MAKER = { name: 'maker', password: 'e2e-maker' }
 const BUILDER = { name: 'builder', password: 'e2e-builder' }
+// Drop's logins on `trim`: `trimmer` may change rows and drop nothing, as a site's own login
+// may (DELETE, no DROP); `pruner` may read it and drop `trim`.`logs` alone.
+const TRIMMER = { name: 'trimmer', password: 'e2e-trimmer' }
+const PRUNER = { name: 'pruner', password: 'e2e-pruner' }
 const [url, shop] = await Promise.all([
   startPostgres(readFileSync(new URL('./seed.sql', import.meta.url), 'utf8'), {
     archive: `CREATE TABLE public.letters (id integer PRIMARY KEY, sender text NOT NULL);
@@ -32,6 +36,8 @@ const [url, shop] = await Promise.all([
       shop: `CREATE TABLE customers (id INT PRIMARY KEY, name VARCHAR(40) NOT NULL);
     INSERT INTO customers VALUES (1, 'Ada'), (2, 'Grace');`,
       depot: '',
+      trim: `CREATE TABLE logs (id INT PRIMARY KEY, line VARCHAR(80));
+    INSERT INTO logs VALUES (1, 'boot');`,
     },
     {
       [CLERK.name]: { password: CLERK.password, grants: ['SELECT, INSERT ON `shop`.*'] },
@@ -43,6 +49,14 @@ const [url, shop] = await Promise.all([
         password: BUILDER.password,
         grants: ['CREATE, SELECT, INSERT ON `shop`.*', 'SELECT ON `depot`.*'],
       },
+      [TRIMMER.name]: {
+        password: TRIMMER.password,
+        grants: ['SELECT, INSERT, UPDATE, DELETE ON `trim`.*'],
+      },
+      [PRUNER.name]: {
+        password: PRUNER.password,
+        grants: ['SELECT ON `trim`.*', 'DROP ON `trim`.`logs`'],
+      },
     },
   ),
 ])
@@ -50,6 +64,9 @@ const [url, shop] = await Promise.all([
 // The MariaDB server's root login, its URL naming no database: what New makes databases on.
 const server = new URL(shop)
 server.pathname = '/'
+// The same server at `trim`, which Drop's logins open.
+const trim = new URL(shop)
+trim.pathname = '/trim'
 
 // A SQLite file beside it, for the same app on another database.
 const notes = join(mkdtempSync(join(tmpdir(), 'otw-db-e2e-')), 'notes.db')
@@ -91,6 +108,12 @@ const connections = connectionsFromEnv({
   DB_ADMIN_SHOP_FEW_ACCESS: 'write',
   DB_ADMIN_SHOP_FEW_LABEL: 'Shop (few grants)',
   DB_ADMIN_SHOP_FEW_TAG: 'development',
+  // The same database on a connection pinned to it: Drop greys everything in the others.
+  DB_ADMIN_SHOP_PIN_URL: shop,
+  DB_ADMIN_SHOP_PIN_ACCESS: 'write',
+  DB_ADMIN_SHOP_PIN_LABEL: 'Shop (pinned)',
+  DB_ADMIN_SHOP_PIN_TAG: 'development',
+  DB_ADMIN_SHOP_PIN_DATABASES: 'one',
   DB_ADMIN_SHOP_RO_URL: shop,
   DB_ADMIN_SHOP_RO_LABEL: 'Shop (read-only)',
   DB_ADMIN_SHOP_RO_TAG: 'staging',
@@ -103,6 +126,15 @@ const connections = connectionsFromEnv({
   DB_ADMIN_SHOP_TABLES_ACCESS: 'write',
   DB_ADMIN_SHOP_TABLES_LABEL: 'Shop (tables)',
   DB_ADMIN_SHOP_TABLES_TAG: 'development',
+  // Drop's logins: rows changed and nothing dropped; one table dropped and nothing else.
+  DB_ADMIN_TRIM_URL: loginUrl(trim.href, TRIMMER.name, TRIMMER.password),
+  DB_ADMIN_TRIM_ACCESS: 'write',
+  DB_ADMIN_TRIM_LABEL: 'Trim (delete only)',
+  DB_ADMIN_TRIM_TAG: 'development',
+  DB_ADMIN_TRIM_ONE_URL: loginUrl(trim.href, PRUNER.name, PRUNER.password),
+  DB_ADMIN_TRIM_ONE_ACCESS: 'write',
+  DB_ADMIN_TRIM_ONE_LABEL: 'Trim (one table)',
+  DB_ADMIN_TRIM_ONE_TAG: 'development',
   // The server as root, its URL naming no database, tagged production: New asks there.
   DB_ADMIN_SERVER_URL: server.href,
   DB_ADMIN_SERVER_ACCESS: 'write',

@@ -1758,7 +1758,8 @@ describe.each([
           characterSet: 'utf8mb4',
           database: DATABASE,
         }
-        expect(await statusOf(admin, started.import)).toEqual(ended)
+        // Said once the import has heard its connection close, a moment after the server.
+        await vi.waitFor(async () => expect(await statusOf(admin, started.import)).toEqual(ended))
         expect((await optionsOf(admin)).current).toEqual(ended)
         expect(await finish(admin, started.import)).toEqual({ done: 1, rolledBack: false })
         // No skip, no retry: neither the statements in doubt nor the one after are taken.
@@ -1836,7 +1837,7 @@ describe.each([
           database: DATABASE,
           rolledBack: true,
         }
-        expect(await statusOf(admin, started.import)).toEqual(ended)
+        await vi.waitFor(async () => expect(await statusOf(admin, started.import)).toEqual(ended))
         // What its end rolled back is the transaction the procedure began, not one from `since`.
         expect(await finish(admin, started.import)).toEqual({ done: since - 1, rolledBack: true })
         // No skip, no retry: the file's COMMIT would call the lost rows kept.

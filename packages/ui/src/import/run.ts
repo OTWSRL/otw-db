@@ -19,7 +19,7 @@ import {
 } from '@otwdesign/db-core/import'
 import { ApiError, type Api } from '../api.ts'
 import { sameReading, type ReadingFrom, type SessionReading } from './check.ts'
-import { shown } from './clean.ts'
+import { shown } from '../clean.ts'
 import { readsSqlMode, statementHead, Words, type Reading, type StatementKind } from './head.ts'
 import { MySqlSplitter, SplitError, type SplitMode, type SplitPoint } from './lex.ts'
 

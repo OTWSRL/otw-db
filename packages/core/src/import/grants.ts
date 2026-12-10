@@ -84,6 +84,87 @@ function granteeIn(text: string): Pick<Line, 'grantee' | 'role' | 'grantOption'>
   }
 }
 
+/** A line of SHOW GRANTS about one table or view, and what it grants on it as a whole. */
+export interface TableGrant {
+  /** Its privileges on the table, not those on some of its columns. */
+  privileges: string[]
+  /** The database's name as it is: a table's row has no pattern. */
+  database: string
+  table: string
+}
+
+/**
+ * What a line grants on one table or view: its privileges there as a whole, as the server writes
+ * them before those on columns or beside them (`SELECT (\`id\`), DROP`); null for any other line.
+ * A column's name is read as a name, whatever it holds: a bracket, a comma, or ` ON `.
+ */
+export function parseTableGrant(line: string): TableGrant | null {
+  if (!line.startsWith('GRANT ')) return null
+  const privileges: string[] = []
+  let at = 'GRANT '.length
+  for (;;) {
+    const name = /^[A-Z_]+(?: (?!ON )[A-Z_]+)*/.exec(line.slice(at))?.[0]
+    if (!name) return null
+    at += name.length
+    if (line.startsWith(' (', at)) {
+      // Some columns' privilege: not the table's.
+      at = columnsEnd(line, at + ' ('.length)
+      if (at === -1) return null
+    } else privileges.push(name)
+    if (line.startsWith(', ', at)) at += ', '.length
+    else if (line.startsWith(' ON ', at)) break
+    else return null
+  }
+  const object = line.slice(at + ' ON '.length)
+  const database = quotedName(object)
+  if (!database || object[database.end] !== '.') return null
+  const table = quotedName(object.slice(database.end + 1))
+  if (!table || !object.startsWith(' TO ', database.end + 1 + table.end)) return null
+  return { privileges, database: database.name, table: table.name }
+}
+
+/** Where a list of columns' names in backticks that starts at `at` ends: after its `)`; -1 if it doesn't. */
+function columnsEnd(line: string, at: number): number {
+  for (let i = at; i < line.length; i++) {
+    if (line[i] === ')') return i + 1
+    if (line[i] === '`') {
+      const name = quotedName(line.slice(i))
+      if (!name) return -1
+      i += name.end - 1
+    }
+  }
+  return -1
+}
+
+/**
+ * What the login holds on one table or view by the lines about that table alone, its own and its
+ * roles', the grants read once for every table asked about. Names are compared as the server does:
+ * exactly, or ignoring case where lower_case_table_names isn't 0.
+ */
+export function tableGrantsReader(
+  grants: readonly string[],
+  reading: GrantReading,
+): (database: string, table: string) => ReadonlySet<string> {
+  const fold = (name: string) => (reading.ignoreCase ? name.toLowerCase() : name)
+  const key = (database: string, table: string) => JSON.stringify([fold(database), fold(table)])
+  const held = new Map<string, Set<string>>()
+  for (const line of grants) {
+    const grant = parseTableGrant(line)
+    if (!grant) continue
+    const at = key(grant.database, grant.table)
+    const privileges = held.get(at) ?? new Set<string>()
+    for (const privilege of grant.privileges) privileges.add(privilege)
+    held.set(at, privileges)
+  }
+  const none: ReadonlySet<string> = new Set()
+  return (database, table) => held.get(key(database, table)) ?? none
+}
+
+/** Whether a table's privileges hold `privilege`, by its name or as ALL PRIVILEGES. */
+export function tableAllows(privileges: ReadonlySet<string>, privilege: string): boolean {
+  return privileges.has(privilege) || privileges.has(ALL)
+}
+
 /** Whether the words have WITH GRANT OPTION among them, as three of their own. */
 function withGrantOption(words: readonly string[]): boolean {
   return words.some(
@@ -461,7 +542,8 @@ export function creatableNames(grants: readonly string[], reading: GrantReading)
   return names
 }
 
-const SERVER_OWN: ReadonlySet<string> = new Set([
+/** The server's own databases, by their names in small letters: the tool makes and drops none of them. */
+export const SERVER_OWN: ReadonlySet<string> = new Set([
   'mysql',
   'sys',
   'information_schema',

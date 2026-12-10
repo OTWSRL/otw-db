@@ -17,10 +17,14 @@ export interface Scratch {
 interface Spec {
   /** Set it to the URL of a server of your own, started with `args`. */
   env: string
-  image: 'mysql:8.4' | 'mariadb:11.4'
+  /** MySQL 8.0.23 is the last whose ANALYZE TABLE flushes the table. */
+  image: 'mysql:8.4' | 'mariadb:11.4' | 'mysql:8.0.23'
   /** The server's own options, after the image. */
   args: string[]
 }
+
+/** Images with no build for an arm64 machine (a Mac): run as amd64, which Docker emulates there. */
+const AMD64_ONLY: ReadonlySet<Spec['image']> = new Set(['mysql:8.0.23'])
 
 const docker = (...args: string[]) =>
   execFileSync('docker', args, { encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] }).trim()
@@ -45,6 +49,7 @@ export async function scratchServer({ env, image, args }: Spec): Promise<Scratch
     password,
     '-p',
     '127.0.0.1::3306',
+    ...(AMD64_ONLY.has(image) ? ['--platform', 'linux/amd64'] : []),
     image,
     ...args,
   )

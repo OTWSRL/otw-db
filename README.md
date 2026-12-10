@@ -52,6 +52,9 @@ a window with the schema's tables in a sidebar, tabs for tables and SQL editors,
   and a collation; a login with a password and what it may do in databases; or a table, from its
   columns and keys; each after a Review of the exact statements. See
   [Making databases, users and tables](#making-databases-users-and-tables).
+- **Drop and Empty:** on a MySQL or MariaDB connection, the ⋯ of a table, a view or the database
+  in the sidebar drops it, or empties a table, after a Review of the exact statement and the name
+  typed. See [Dropping and emptying](#dropping-and-emptying).
 - **Shortcuts:** ⌘P open a table, ⌘K open another database, ⌘E new SQL editor, ⌘R refresh, ⌘F
   filter, ⌥W close the tab (a browser keeps ⌘W), ⌘[ and ⌘] switch tabs. Ctrl instead of ⌘ off a
   Mac.
@@ -763,6 +766,92 @@ Its endpoints, for a viewer with write access:
   answers each statement's outcome and the database (and the table) as the server lists it. An
   error status means nothing was sent; once a statement has been, the answer is 200 with each
   one's outcome, and a note where the name couldn't be read back.
+
+## Dropping and emptying
+
+On a MySQL or MariaDB connection a write viewer has a **⋯** on every table and view in the
+sidebar, shown on hover and on focus; a right-click, the menu key or ⇧F10 opens the same menu, and
+the arrow keys move through it. A table's has Open, Structure, **Empty table…** and **Drop
+table…**; a view's Open and **Drop view…**; the database's name at the top of the sidebar has a
+⋯ with **Drop database…**. What the login's grants don't allow is greyed, with why ("This login
+has no DROP on \`shop\`."): `DROP` or `DELETE` on everything, on the database, or on that table
+alone, read from `SHOW GRANTS` as New reads it. That reading is a help, not a guard: the server
+decides. On a connection pinned with `databases: 'one'`, everything in another database is
+greyed, with the server's why.
+
+The dialog reads what goes from the server when it opens: a table's rows (counted up to 100,000
+within 5 seconds, else the server's guess), its size, its triggers, which go with it, the views
+that read it (on MariaDB, which lists no such thing, those whose definition names it), and the
+tabs that will close; a database's tables, views, routines, events, triggers, rows and size.
+**Empty table** offers **Truncate** (fast; AUTO_INCREMENT starts again at 1; DELETE triggers don't
+fire; it needs `DROP`; a MariaDB system-versioned table refuses it) or **Delete every row** (a
+`DELETE`: slower on big tables; all or nothing on InnoDB, while on MyISAM, Aria and any engine the
+tool can't be sure undoes part of a statement, the rows deleted before a stop or an error stay
+deleted; AUTO_INCREMENT goes on counting; DELETE triggers fire for each row), Truncate where the
+login may and no foreign key refers to the table. The Review shows the exact statement
+(``DROP TABLE `db`.`t` ``, `DROP VIEW`, `DROP DATABASE`, `TRUNCATE TABLE` or `DELETE FROM`, never
+`IF EXISTS`), says what a DELETE does to the rows of tables that refer to it, followed from table to
+table and database to database by each key's ON DELETE rule and named with the keys they go by
+(`CASCADE`, `SET NULL`, or a refusal where a key holds rows back; a key of a table to itself,
+which InnoDB checks row by row; a cascade 15 keys deep or round a circle, past what InnoDB
+follows), what a system-versioned table keeps in its history, and on MySQL 8.0.16 and later that a
+view another login defined may be refused for want of `SYSTEM_USER`; and it offers **Copy CREATE
+TABLE** and **Export** of the rows first: MySQL can't undo a drop, and the tool keeps no backup of
+a database. The name to type is shown between quotes with its spaces as they are. The button runs
+once it is typed; on a `production` connection it reads "Drop on production" and a second
+question asks again, which keeps the focus until it is answered or Escape closes it alone. Where
+what goes changed since the Review (`plan-changed`, below), the dialog reads it again and shows
+the Review anew, its name to be typed again. Done says whether the statement ran, was refused
+(with the server's error) or is in doubt; after anything but "ran" the tool reads the server
+again and says whether it is still there and, for a database, what is left in it: MariaDB's
+`DROP DATABASE` drops some of what it holds before it refuses. The sidebar is read again, and Done
+says once it has been; the tabs of what is gone close, and after a database the sidebar moves to
+the connection's own. Where the answer was lost, or what is left couldn't be read back, what the
+sidebar lists then decides: the tabs of what it no longer lists close, and Done says so. A grid's
+count from Count goes once its tab is read again, after an emptying too.
+
+Before anything is sent the tool refuses (400): the server's own databases, whatever goes in
+them; the database the connection's URL names, in any case and as the server itself names it
+(`DATABASE()`, folded as the server folds names), without which no connection of it opens (on a
+server that tells names apart by case, another database whose name differs from it in case alone
+is refused too, and says so, so that it can't be taken for it); on a connection pinned with
+`databases: 'one'`, any database and anything outside its own; a name the server doesn't list, or
+lists as another kind; a table or database another table's foreign key
+refers to, as far as the login sees the keys; and Truncate of such a table, or of a
+system-versioned one. Names are the server's own, in backticks, checked again against what it
+lists, exactly, or ignoring case where `lower_case_table_names` says so. The statement runs on a
+connection of its own with an import's statement limit (`imports.statementTimeoutMs`), not the
+editor's: a `DELETE` stopped there is undone by InnoDB, which takes time too, and Done says so;
+on another engine Done says the rows it deleted stay deleted, with the rows read back. A `DELETE`
+turns autocommit on in its own session first, so that it is kept on a server whose sessions start
+with it off. A `DROP` or `TRUNCATE` waits 10 seconds at most (`lock_wait_timeout`) for another
+session that holds what it drops, such as a long transaction or a backup, as every read of it
+queues behind it meanwhile: past that the server refuses (1205), nothing is dropped, and Done
+says to try again later. After an emptying that ran on MySQL 8.0.24 or later, whose count of a
+table's rows is kept for a day by default (`information_schema_stats_expiry`), the tool sends
+`ANALYZE NO_WRITE_TO_BINLOG TABLE` where the login has `SELECT` and `INSERT` on it, for the
+table and for each table its `DELETE`'s `ON DELETE CASCADE` deleted rows from (20 of them at
+most), so the sidebar shows the new counts. Before 8.0.24 it sends none, as there `ANALYZE TABLE`
+makes every new read of the table wait for the reads already running. Where it sends none, or
+one fails, Done names the counts that may stay old for a while. One table at a time; nothing for
+PostgreSQL or SQLite.
+
+Its endpoints, for a viewer with write access:
+
+- `GET drop-options?connection=&database=` answers what the menus offer there:
+  `{ database, drop, items: [{ name, kind, drop, empty? }] }`, each choice `{ allowed, why? }`.
+  With `&facts=1`, and `&name=` for a table or view, it answers what the dialog shows.
+- `POST drop` with `{ connection, drop: { kind: 'table' | 'view' | 'database' | 'empty',
+database, name?, how?: 'truncate' | 'delete' }, dryRun: true }` answers
+  `{ statement, plan, notes }` and changes nothing. The plan holds the statement and what it
+  names as the server has it: a table's `CREATE_TIME` and columns, a view's definition, what a
+  database holds. Sent with that `plan` and `confirm`, the name typed, it builds the plan again
+  from what the server lists, runs nothing if it isn't the one shown (409, `plan-changed`: a
+  table renamed away and another renamed to its name, or a table made in the database since), and
+  answers `{ outcome, left?, notes? }`. Two drops run at once on a connection (409,
+  `drop-limit`); a dry run takes no place among them. The audit log has an action of its own,
+  `drop`, for emptying too: the statement before it is sent, then its outcome; the `ANALYZE` after
+  an emptying on MySQL is logged the same way, with `analyze: true`.
 
 ## Mounting it
 

@@ -5,7 +5,7 @@ import {
   type CharacterSetReading,
   type ImportLimits,
 } from '@otwdesign/db-core/import'
-import { shown } from './clean.ts'
+import { shown } from '../clean.ts'
 import {
   GLOBAL_SCOPES,
   isAscii,

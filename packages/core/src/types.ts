@@ -1,4 +1,5 @@
 import type { CreateMake, CreateState } from './create/protocol.ts'
+import type { DropKind, DropState } from './drop/protocol.ts'
 
 /** The databases a connection can be, chosen by its URL's scheme. */
 export type DriverKind = 'postgres' | 'mysql' | 'sqlite'
@@ -65,6 +66,13 @@ export interface Capabilities {
    * the login may make, the New dialog asks the server when it opens.
    */
   create?: boolean
+  /**
+   * Tables, views and databases dropped, and tables emptied, from the sidebar's menus, the server
+   * writing the statement: MySQL and MariaDB. The API sets it, with no query: a driver offers it
+   * with `importer()`, which runs the statement. What the login's grants allow, the menus ask the
+   * server.
+   */
+  drop?: boolean
   /**
    * The SQL editor's Go runs all its statements on one session of their own, for a write viewer:
    * MySQL, MariaDB and PostgreSQL. The API sets it: a driver offers it with `script()`. Elsewhere,
@@ -674,6 +682,7 @@ export interface AuditEvent {
     | 'restore'
     | 'import'
     | 'create'
+    | 'drop'
   /**
    * The SQL run, or for `rows`, the table read. For `import`, a batch's statements, each ended
    * with `;` and a new line, logged before the first is sent. The other events of an import say
@@ -710,6 +719,8 @@ export interface AuditEvent {
   import?: ImportAudit
   /** For `create`: which part of it. */
   create?: CreateAudit
+  /** For `drop`: which part of it. */
+  drop?: DropAudit
   /**
    * For `query`: the Go of the SQL editor the statement was one of, by the id its browser gave
    * it. Every statement of a Go has it, a read viewer's and SQLite's too (which run a statement
@@ -742,6 +753,29 @@ export interface CreateAudit {
   make: CreateMake['kind']
   /** With `end`, each statement's, in order. */
   outcomes?: CreateState[]
+}
+
+/**
+ * What an audit event says of a drop or an emptying from the sidebar's menus. It is logged twice:
+ * before its one statement is sent, with that statement as the event's `statement`, ended with `;`
+ * and a new line; and after, with its outcome after its `;` (`-- ran`), a refusal as the event's
+ * `error`. What its run sets in its own session first (autocommit on, for a DELETE; a short
+ * lock_wait_timeout, for the others) is no statement of the drop, and isn't logged.
+ *
+ * After an emptying that ran on MySQL 8.0.24 or later, each ANALYZE TABLE that refreshes MySQL's
+ * cached count of rows, the table's and those of the tables its cascade reached, is logged the
+ * same way, twice, with `analyze`: it changes no rows.
+ */
+export interface DropAudit {
+  step: 'start' | 'end'
+  /** What goes: a table, a view, a database, or a table's rows (`empty`). */
+  kind: DropKind
+  /** For `empty`: by TRUNCATE or by DELETE. */
+  how?: 'truncate' | 'delete'
+  /** With `end`: what became of the statement. */
+  outcome?: DropState
+  /** The ANALYZE TABLE sent after an emptying that ran, on MySQL: not the emptying itself. */
+  analyze?: true
 }
 
 /**

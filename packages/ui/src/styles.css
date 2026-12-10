@@ -480,11 +480,82 @@ kbd {
 .tree-item .name {
   overflow: hidden;
   text-overflow: ellipsis;
+  /* A name's spaces as they are: one at its start, or several in a row, is typed so. Its line
+     breaks are spaces by then (`oneLine`): it stays on one line. */
+  white-space: pre;
 }
 .tree-item .count {
   margin-left: auto;
   color: var(--text-faint);
   font-size: 11px;
+}
+.tree-row {
+  display: flex;
+  align-items: center;
+}
+.tree-row .tree-item {
+  flex: 1;
+  min-width: 0;
+}
+.sidebar-database {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+}
+.sidebar-database .select {
+  flex: 1;
+  min-width: 0;
+}
+.sidebar-name {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  font-weight: 600;
+  text-overflow: ellipsis;
+  white-space: pre;
+}
+/* A row's ⋯ shows on hover and on focus, and stays while its menu is open. */
+.tree-more {
+  flex: none;
+  width: 22px;
+  height: 22px;
+  padding: 0;
+  border: 0;
+  border-radius: 5px;
+  background: transparent;
+  color: var(--text-dim);
+  cursor: pointer;
+  opacity: 0;
+}
+.sidebar-database .tree-more,
+.tree-row:hover .tree-more,
+.tree-more:focus-visible,
+.tree-more[aria-expanded='true'] {
+  opacity: 1;
+}
+.tree-more:hover,
+.tree-more[aria-expanded='true'] {
+  background: var(--bg-hover);
+}
+.menu.item-menu {
+  position: fixed;
+  bottom: auto;
+  z-index: 20;
+  max-width: 300px;
+}
+.menu button[aria-disabled='true'] {
+  color: var(--text-faint);
+  cursor: default;
+}
+.menu button[aria-disabled='true']:hover,
+.menu button[aria-disabled='true']:focus-visible {
+  background: var(--bg-hover);
+  color: var(--text-dim);
+}
+.menu-why {
+  display: block;
+  font-size: 11px;
+  white-space: normal;
 }
 .tree-empty {
   padding: 12px 8px;
@@ -1437,4 +1508,39 @@ kbd {
   min-height: 44px;
   padding: 4px 8px;
   resize: vertical;
+}
+
+/* Drop and Empty */
+
+.drop .drop-name {
+  font-family: var(--mono);
+  font-weight: 500;
+  white-space: pre-wrap;
+  word-break: break-all;
+}
+.drop-what {
+  display: grid;
+  gap: 4px;
+  margin: 0;
+  padding-left: 20px;
+}
+.drop-how {
+  display: grid;
+  gap: 8px;
+}
+.drop-choice {
+  display: flex;
+  align-items: baseline;
+  gap: 8px;
+}
+.drop-keep {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+}
+.drop section pre {
+  margin: 0;
+  white-space: pre-wrap;
+  word-break: break-all;
 }

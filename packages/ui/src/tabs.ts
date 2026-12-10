@@ -22,6 +22,11 @@ export type TabsAction =
   | { type: 'activate'; id: string }
   | { type: 'cycle'; by: 1 | -1 }
   | { type: 'edit-sql'; id: string; sql: string }
+  /**
+   * Closes the tabs of tables and views that are gone from `schema`: those of `tables`; or, with
+   * no `tables`, every one there but those of `keep`. SQL editors stay.
+   */
+  | { type: 'close-tables'; schema: string; tables?: readonly string[]; keep?: readonly string[] }
 
 export const EMPTY_TABS: TabsState = { tabs: [], active: null, queries: 0 }
 
@@ -73,6 +78,18 @@ export function tabsReducer(state: TabsState, action: TabsAction): TabsState {
       const index = state.tabs.findIndex((t) => t.id === state.active)
       const next = (index + action.by + state.tabs.length) % state.tabs.length
       return { ...state, active: state.tabs[next]!.id }
+    }
+    case 'close-tables': {
+      const gone = (tab: Tab) =>
+        tab.kind === 'table' &&
+        tab.schema === action.schema &&
+        (action.tables ? action.tables.includes(tab.table) : !action.keep?.includes(tab.table))
+      if (!state.tabs.some(gone)) return state
+      // As each closes, the next shows: the active one's right-hand neighbour that stays, or else the left.
+      let next = state
+      for (const tab of state.tabs.filter(gone))
+        next = tabsReducer(next, { type: 'close', id: tab.id })
+      return next
     }
     case 'edit-sql':
       return {

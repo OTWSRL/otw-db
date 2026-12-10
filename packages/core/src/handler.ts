@@ -20,6 +20,7 @@ import { ROUTES } from './routes.ts'
 import { SCRIPT_MAX_BYTES } from './script/protocol.ts'
 import type * as BackupApi from './backup/api.ts'
 import type * as CreateApi from './create/api.ts'
+import type * as DropApi from './drop/api.ts'
 import type * as ImportApi from './import/api.ts'
 import type * as ScriptApi from './script/api.ts'
 import { renderAsset, renderIndex, type UiAssets } from './ui.ts'
@@ -245,6 +246,21 @@ export function createDbAdmin(options: DbAdminOptions): DbAdmin {
     timeoutMs: limits.timeoutMs,
   })
 
+  // Loaded on the first request about a drop, and never by a host whose viewers drop nothing.
+  let dropApi: Promise<typeof DropApi> | undefined
+  const drops = () => (dropApi ??= import('./drop/api.ts'))
+  /**
+   * What a drop endpoint needs to know. A drop names its database, so none is reached; its
+   * statement has an import's limit, as a DELETE of many rows may take long.
+   */
+  const dropContext = async (viewer: Viewer, connection: unknown) => ({
+    ...(await reach(viewer, connection)),
+    viewer,
+    record,
+    timeoutMs: limits.timeoutMs,
+    statementMs: importSettings.statementTimeoutMs,
+  })
+
   function driver(connection: ConnectionConfig): Driver {
     let found = drivers.get(connection.name)
     if (!found) {
@@ -382,6 +398,7 @@ export function createDbAdmin(options: DbAdminOptions): DbAdmin {
               backup: typeof opened.session === 'function',
               import: typeof opened.importer === 'function',
               create: typeof opened.importer === 'function',
+              drop: typeof opened.importer === 'function',
               script: typeof opened.script === 'function',
             }
           } catch (error) {
@@ -820,6 +837,23 @@ export function createDbAdmin(options: DbAdminOptions): DbAdmin {
         const body = await json(request)
         // Not with the request's signal: a run that started finishes, and is logged, either way.
         return (await creates()).create(await createContext(viewer, body.connection), body)
+      },
+    },
+    {
+      method: 'GET',
+      path: '/api/drop-options',
+      async run(request, viewer) {
+        const params = new URL(request.url).searchParams
+        return (await drops()).options(await dropContext(viewer, params.get('connection')), params)
+      },
+    },
+    {
+      method: 'POST',
+      path: '/api/drop',
+      async run(request, viewer) {
+        const body = await json(request)
+        // Not with the request's signal: a statement that was sent finishes, and is logged, either way.
+        return (await drops()).drop(await dropContext(viewer, body.connection), body)
       },
     },
     {

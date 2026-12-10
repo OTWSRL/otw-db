@@ -12,6 +12,11 @@ import type {
   CreateRequest,
   DatabaseList,
   DriverKind,
+  DropDone,
+  DropFacts,
+  DropOptions,
+  DropPlan,
+  DropRequest,
   ExportFormat,
   Filter,
   QueryResult,
@@ -422,6 +427,21 @@ export function createApi(config: UiConfig, onUnauthorized: () => void, database
     /** A dry run's statements and plan; or, with the plan, their run and each one's outcome. */
     createPlan: (request: CreateRequest & { dryRun: true }) => call<CreatePlan>('/create', request),
     createRun: (request: CreateRequest & { plan: string }) => call<CreateDone>('/create', request),
+    /**
+     * What the sidebar's menus offer in one of the server's databases (MySQL's schemas), from the
+     * login's grants. A drop names its database, so none of its calls take this API's database.
+     */
+    dropOptions: (connection: string, database: string) =>
+      call<DropOptions>(`/drop-options?${q({ connection, database })}`),
+    /** What the Drop dialog shows of a table or view, or of the database where no name is given. */
+    dropFacts: (connection: string, database: string, name?: string) =>
+      call<DropFacts>(
+        `/drop-options?${q({ connection, database, ...(name === undefined ? {} : { name }), facts: '1' })}`,
+      ),
+    /** A dry run's statement and plan; or, with the plan and the name typed, its run and outcome. */
+    dropPlan: (request: DropRequest & { dryRun: true }) => call<DropPlan>('/drop', request),
+    dropRun: (request: DropRequest & { plan: string; confirm: string }) =>
+      call<DropDone>('/drop', request),
   }
   return api
 }

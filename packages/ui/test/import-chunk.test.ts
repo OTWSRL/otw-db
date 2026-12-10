@@ -21,7 +21,6 @@ describe('the import dialog’s code', () => {
     expect(sources.has(DIALOG)).toBe(true)
     expect([...sources.keys()].filter((name) => name.startsWith('import/')).sort()).toEqual([
       'import/check.ts',
-      'import/clean.ts',
       'import/head.ts',
       'import/lex.ts',
       'import/run.ts',

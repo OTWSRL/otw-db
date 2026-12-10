@@ -34,6 +34,23 @@ export type {
   CreateUser,
 } from './create/protocol.ts'
 export type {
+  DropChoice,
+  DropDone,
+  DropFacts,
+  DropItem,
+  DropKind,
+  DropLeft,
+  DropName,
+  DropNote,
+  DropOptions,
+  DropOutcome,
+  DropPlan,
+  DropRequest,
+  DropRows,
+  DropState,
+  DropWhat,
+} from './drop/protocol.ts'
+export type {
   ImportAcceptedLine,
   ImportBatch,
   ImportBeatLine,

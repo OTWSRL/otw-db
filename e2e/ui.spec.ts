@@ -46,7 +46,7 @@ test('asks to sign in without the token, and lists connections with it', async (
   await signIn(page)
   const list = page.getByRole('list', { name: 'Connections' })
   // In the order of their names: live, local, main, ops, server, shop, shop-few, shop-modes,
-  // shop-ro, shop-tables, users-only.
+  // shop-pin, shop-ro, shop-tables, trim, trim-one, users-only.
   await expect(list.getByRole('button')).toHaveText([
     /Blog \(read-only\)\s*PostgreSQL · live\s*staging/i,
     /Notes\s*SQLite · local\s*local/i,
@@ -56,8 +56,11 @@ test('asks to sign in without the token, and lists connections with it', async (
     /Shop\s*MySQL · shop\s*production/i,
     /Shop \(few grants\)\s*MySQL · shop-few\s*development/i,
     /Shop \(another sql_mode\)\s*MySQL · shop-modes\s*production/i,
+    /Shop \(pinned\)\s*MySQL · shop-pin\s*development/i,
     /Shop \(read-only\)\s*MySQL · shop-ro\s*staging/i,
     /Shop \(tables\)\s*MySQL · shop-tables\s*development/i,
+    /Trim \(delete only\)\s*MySQL · trim\s*development/i,
+    /Trim \(one table\)\s*MySQL · trim-one\s*development/i,
     /Users only\s*MySQL · users-only\s*development/i,
   ])
   await expect(list.getByRole('button', { name: 'Operations' })).toHaveAccessibleDescription(
@@ -2657,9 +2660,11 @@ INSERT INTO ${table} VALUES (4, 'plum');
     const dialog = await importDialog(page)
     await expect(dialog.getByText(/^MariaDB 11\.4/)).toBeVisible()
     await expect(dialog.getByLabel('Database to import into')).toHaveValue('shop')
+    // Every database the server lists but its own: `trim` is the drop tests'.
     await expect(dialog.getByLabel('Database to import into').getByRole('option')).toHaveText([
       'depot',
       'shop',
+      'trim',
     ])
     await dialog.getByLabel('SQL file').setInputFiles(file)
     await dialog.getByRole('button', { name: 'Check file' }).click()
@@ -4496,5 +4501,805 @@ INSERT INTO ${table} VALUES (2);
     await dialog.getByRole('button', { name: 'Close' }).click()
     await expect((await importDialog(page)).getByLabel('SQL file')).toBeVisible()
     expect(scripts).toHaveLength(3)
+  })
+})
+
+test.describe('dropping and emptying from the sidebar', () => {
+  /** In every name made, so that a test run again finds none of its own there. */
+  const run = Date.now().toString(36)
+
+  // Signed in first: what each test makes, it makes through the API.
+  test.beforeEach(async ({ page }) => signIn(page))
+
+  /** One statement on the server's root connection, which names no database. */
+  const query = async (page: Page, sql: string) => {
+    const response = await page.request.post('/api/query', {
+      headers: { 'x-db-admin': '1' },
+      data: { connection: 'server', sql },
+    })
+    expect(response.ok(), await response.text()).toBe(true)
+    return (await response.json()) as { rows: string[][] }
+  }
+
+  async function openMariaDb(page: Page, label: string) {
+    await signIn(page)
+    await page.getByRole('button', { name: label, exact: true }).click()
+    await expect(page.getByLabel('Connection', { exact: true })).toContainText(/MariaDB 11\.4/)
+  }
+
+  /** A table's or view's row in the sidebar. */
+  const row = (page: Page, name: string) =>
+    page
+      .getByRole('list', { name: 'Items' })
+      .getByRole('listitem')
+      // The row itself, not the group's item that holds it.
+      .filter({
+        has: page.getByRole('button', { name: new RegExp(`^${name}`) }),
+        hasNot: page.getByRole('list'),
+      })
+
+  /** Opens a row's ⋯ menu with the mouse, as a person does: the ⋯ shows once the row is hovered. */
+  async function menuOf(page: Page, name: string) {
+    await row(page, name).hover()
+    await row(page, name).getByRole('button', { name: 'More' }).click()
+    const menu = page.getByRole('menu', { name })
+    await expect(menu).toBeVisible()
+    return menu
+  }
+
+  test('drops a table on production, after its name is typed and the second question; its tab closes', async ({
+    page,
+  }) => {
+    const table = `gone_${run}`
+    await query(page, `CREATE TABLE shop.${table} (id INT PRIMARY KEY, note TEXT)`)
+    await query(page, `INSERT INTO shop.${table} VALUES (1, 'a'), (2, 'b')`)
+    await openMariaDb(page, 'Shop')
+    await page.getByRole('button', { name: new RegExp(`^${table}`) }).click()
+    await expect(page.getByRole('tab', { name: new RegExp(table) })).toBeVisible()
+    const menu = await menuOf(page, table)
+    await expect(menu.getByRole('menuitem')).toHaveText([
+      'Open',
+      'Structure',
+      'Empty table…',
+      'Drop table…',
+    ])
+    await menu.getByRole('menuitem', { name: 'Drop table…' }).click()
+    const dialog = page.getByRole('dialog', { name: 'Drop table' })
+    await expect(dialog.getByRole('list', { name: 'What goes' })).toContainText('2 rows')
+    await expect(dialog.getByRole('list', { name: 'What goes' })).toContainText(
+      'Its open tab closes.',
+    )
+    await dialog.getByRole('button', { name: 'Review' }).click()
+    await expect(dialog.getByRole('region', { name: 'Statement' })).toHaveText(
+      `DROP TABLE \`shop\`.\`${table}\`;`,
+    )
+    await expect(dialog).toContainText('MariaDB can’t undo this.')
+    await expect(dialog.getByRole('button', { name: 'Copy CREATE TABLE' })).toBeVisible()
+    const drop = dialog.getByRole('button', { name: 'Drop on production' })
+    await expect(drop).toHaveClass(/danger/)
+    await expect(drop).toBeDisabled()
+    await dialog.getByLabel('Name, to confirm').fill(table.slice(0, -1))
+    await expect(drop).toBeDisabled()
+    await dialog.getByLabel('Name, to confirm').fill(table)
+    await drop.click()
+    // The second question, as Import SQL asks; cancelled, nothing is sent.
+    const again = page.getByRole('alertdialog', { name: 'Drop on production?' })
+    await expect(again).toContainText('Shop is tagged production.')
+    await again.getByRole('button', { name: 'Cancel' }).click()
+    await expect(again).toHaveCount(0)
+    expect(
+      (
+        await query(
+          page,
+          `SELECT COUNT(*) FROM information_schema.TABLES WHERE TABLE_SCHEMA = 'shop' AND TABLE_NAME = '${table}'`,
+        )
+      ).rows,
+    ).toEqual([['1']])
+    await drop.click()
+    await again.getByRole('button', { name: 'Drop on production' }).click()
+    await expect(dialog.getByRole('heading', { name: 'Done' })).toBeVisible()
+    await expect(dialog.getByRole('list', { name: 'Statement run' })).toContainText(
+      `DROP TABLE \`shop\`.\`${table}\`;Ran`,
+    )
+    await expect(dialog.getByRole('status')).toHaveText(
+      'The table is gone. The sidebar was read again.',
+    )
+    await dialog.getByRole('button', { name: 'Close' }).click()
+    await expect(dialog).toHaveCount(0)
+    await expect(page.getByRole('tab', { name: new RegExp(table) })).toHaveCount(0)
+    await expect(page.getByRole('button', { name: new RegExp(`^${table}`) })).toHaveCount(0)
+    // And its saved state with it: a reload opens no tab of it.
+    await page.reload()
+    await expect(page.getByRole('button', { name: /^customers/ })).toBeVisible()
+    await expect(page.getByRole('tab', { name: new RegExp(table) })).toHaveCount(0)
+  })
+
+  test('empties a table as a login with DELETE alone: Truncate is greyed, with why', async ({
+    page,
+  }) => {
+    const table = `rows_${run}`
+    await query(page, `CREATE TABLE trim.${table} (id INT AUTO_INCREMENT PRIMARY KEY)`)
+    await query(page, `INSERT INTO trim.${table} VALUES (), (), ()`)
+    try {
+      await openMariaDb(page, 'Trim (delete only)')
+      const menu = await menuOf(page, table)
+      await menu.getByRole('menuitem', { name: 'Empty table…' }).click()
+      const dialog = page.getByRole('dialog', { name: 'Empty table' })
+      await expect(dialog.getByRole('list', { name: 'What it holds' })).toContainText('3 rows')
+      const truncate = dialog.getByRole('radio', { name: 'Truncate' })
+      await expect(truncate).toBeDisabled()
+      await expect(truncate).toHaveAccessibleDescription(
+        `This login has no DROP on \`trim\`.\`${table}\`: Truncate needs it.`,
+      )
+      await expect(dialog.getByRole('radio', { name: 'Delete every row' })).toBeChecked()
+      await dialog.getByRole('button', { name: 'Review' }).click()
+      await expect(dialog.getByRole('region', { name: 'Statement' })).toHaveText(
+        `DELETE FROM \`trim\`.\`${table}\`;`,
+      )
+      await dialog.getByLabel('Name, to confirm').fill(table)
+      await dialog.getByRole('button', { name: 'Empty', exact: true }).click()
+      await expect(dialog.getByRole('status')).toHaveText(
+        'The table is empty. The sidebar was read again.',
+      )
+      expect((await query(page, `SELECT COUNT(*) FROM trim.${table}`)).rows).toEqual([['0']])
+    } finally {
+      await query(page, `DROP TABLE IF EXISTS trim.${table}`)
+    }
+  })
+
+  test('drops a database, after which the sidebar moves to the connection’s own', async ({
+    page,
+  }) => {
+    const database = `gone_db_${run}`
+    await query(page, `CREATE DATABASE ${database}`)
+    await query(page, `CREATE TABLE ${database}.t (id INT)`)
+    try {
+      await openMariaDb(page, 'Shop')
+      const schema = page.getByLabel('Schema')
+      await expect(schema.getByRole('option', { name: database, exact: true })).toBeAttached()
+      await schema.selectOption(database)
+      await page.getByRole('button', { name: /^t/ }).click()
+      await page.getByRole('button', { name: 'More for the database' }).click()
+      await page
+        .getByRole('menu', { name: `Database ${database}` })
+        .getByRole('menuitem', { name: 'Drop database…' })
+        .click()
+      const dialog = page.getByRole('dialog', { name: 'Drop database' })
+      await expect(dialog.getByRole('list', { name: 'What goes' })).toContainText(
+        '1 table, 0 views, 0 routines, 0 events, 0 triggers',
+      )
+      await dialog.getByRole('button', { name: 'Review' }).click()
+      await expect(dialog.getByRole('region', { name: 'Statement' })).toHaveText(
+        `DROP DATABASE \`${database}\`;`,
+      )
+      await expect(dialog).toContainText(
+        'The tool keeps no backup of a database: take one with mysqldump first.',
+      )
+      await dialog.getByLabel('Name, to confirm').fill(database)
+      await dialog.getByRole('button', { name: 'Drop on production' }).click()
+      await page
+        .getByRole('alertdialog', { name: 'Drop on production?' })
+        .getByRole('button', { name: 'Drop on production' })
+        .click()
+      await expect(dialog.getByRole('status')).toHaveText(
+        'The database is gone. The sidebar was read again.',
+      )
+      await dialog.getByRole('button', { name: 'Close' }).click()
+      await expect(schema).toHaveValue('shop')
+      await expect(page.getByRole('tab', { name: /^t\b/ })).toHaveCount(0)
+      await expect(schema.getByRole('option', { name: database, exact: true })).toHaveCount(0)
+    } finally {
+      await query(page, `DROP DATABASE IF EXISTS ${database}`)
+    }
+  })
+
+  test('greys what the login’s grants don’t allow, and the connection’s own database, with why', async ({
+    page,
+  }) => {
+    const table = `kept_${run}`
+    await query(page, `CREATE TABLE trim.${table} (id INT)`)
+    try {
+      await openMariaDb(page, 'Trim (one table)')
+      let menu = await menuOf(page, table)
+      const drop = menu.getByRole('menuitem', { name: 'Drop table…' })
+      await expect(drop).toHaveAttribute('aria-disabled', 'true')
+      await expect(drop).toHaveAccessibleDescription(
+        `This login has no DROP on \`trim\`.\`${table}\`.`,
+      )
+      await expect(
+        menu.getByRole('menuitem', { name: 'Empty table…' }),
+      ).toHaveAccessibleDescription(`This login has no DROP or DELETE on \`trim\`.\`${table}\`.`)
+      // Greyed, it opens nothing: clicked all the same, past Playwright's own wait for it.
+      await drop.click({ force: true })
+      await expect(page.getByRole('dialog')).toHaveCount(0)
+      await page.keyboard.press('Escape')
+      // Its one table's DROP is its own.
+      menu = await menuOf(page, 'logs')
+      await expect(menu.getByRole('menuitem', { name: 'Drop table…' })).not.toHaveAttribute(
+        'aria-disabled',
+      )
+      await page.keyboard.press('Escape')
+      await page.getByRole('button', { name: 'More for the database' }).click()
+      const own = page
+        .getByRole('menu', { name: 'Database trim' })
+        .getByRole('menuitem', { name: 'Drop database…' })
+      await expect(own).toHaveAttribute('aria-disabled', 'true')
+      await expect(own).toHaveAccessibleDescription(
+        '`trim` is the database connection "trim-one" opens: without it no connection of it opens, so the tool never drops it.',
+      )
+    } finally {
+      await query(page, `DROP TABLE IF EXISTS trim.${table}`)
+    }
+  })
+
+  test('opens a row’s menu from the keyboard, and from a right-click, and moves through it with the arrows', async ({
+    page,
+  }) => {
+    await openMariaDb(page, 'Shop')
+    const customers = page.getByRole('button', { name: /^customers/ })
+    await customers.focus()
+    await page.keyboard.press('Tab')
+    const more = row(page, 'customers').getByRole('button', { name: 'More' })
+    await expect(more).toBeFocused()
+    await expect(more).toHaveAccessibleDescription('customers')
+    await page.keyboard.press('Enter')
+    const menu = page.getByRole('menu', { name: 'customers' })
+    await expect(menu.getByRole('menuitem', { name: 'Open' })).toBeFocused()
+    await page.keyboard.press('ArrowDown')
+    await expect(menu.getByRole('menuitem', { name: 'Structure' })).toBeFocused()
+    await page.keyboard.press('ArrowUp')
+    await page.keyboard.press('ArrowUp')
+    await expect(menu.getByRole('menuitem', { name: 'Drop table…' })).toBeFocused()
+    await page.keyboard.press('Escape')
+    await expect(menu).toHaveCount(0)
+    await expect(more).toBeFocused()
+    // ⇧F10, as the menu key, opens it from the row itself.
+    await customers.focus()
+    await page.keyboard.press('Shift+F10')
+    await expect(menu.getByRole('menuitem', { name: 'Open' })).toBeFocused()
+    await page.keyboard.press('ArrowDown')
+    await page.keyboard.press('Enter')
+    await expect(menu).toHaveCount(0)
+    await expect(page.getByRole('tab', { name: /customers/ })).toBeVisible()
+    await expect(page.getByRole('tab', { name: /customers/ })).toHaveAttribute(
+      'aria-selected',
+      'true',
+    )
+    // A right-click opens it where the mouse is, and a click elsewhere closes it.
+    await customers.click({ button: 'right' })
+    await expect(menu).toBeVisible()
+    await page.mouse.click(600, 400)
+    await expect(menu).toHaveCount(0)
+  })
+
+  test('does nothing on Escape or a click outside while it runs, and holds the page meanwhile', async ({
+    page,
+  }) => {
+    const table = `held_${run}`
+    await query(page, `CREATE TABLE trim.${table} (id INT)`)
+    let release!: () => void
+    const released = new Promise<void>((resolve) => (release = resolve))
+    let reached!: () => void
+    const running = new Promise<void>((resolve) => (reached = resolve))
+    await page.route('**/api/drop', async (route) => {
+      if (JSON.parse(route.request().postData() ?? '{}').plan) {
+        reached()
+        await released
+      }
+      await route.continue()
+    })
+    try {
+      await openMariaDb(page, 'Trim (delete only)')
+      await (await menuOf(page, table)).getByRole('menuitem', { name: 'Empty table…' }).click()
+      const dialog = page.getByRole('dialog', { name: 'Empty table' })
+      await dialog.getByRole('button', { name: 'Review' }).click()
+      await dialog.getByLabel('Name, to confirm').fill(table)
+      await dialog.getByRole('button', { name: 'Empty', exact: true }).click()
+      await running
+      await expect(dialog.getByRole('button', { name: 'Emptying…' })).toBeDisabled()
+      await page.keyboard.press('Escape')
+      await page.mouse.click(5, 5)
+      await expect(dialog).toBeVisible()
+      // Nothing behind it takes a shortcut meanwhile: no editor opens.
+      await page.keyboard.press(`${MOD}+e`)
+      expect(await warnsOnLeaving(page)).toBe(true)
+      release()
+      await expect(dialog.getByRole('heading', { name: 'Done' })).toBeVisible()
+      await page.keyboard.press('Escape')
+      await page.mouse.click(5, 5)
+      await expect(dialog).toBeVisible()
+      expect(await warnsOnLeaving(page)).toBe(false)
+      await dialog.getByRole('button', { name: 'Close' }).click()
+      await expect(dialog).toHaveCount(0)
+      await expect(page.getByText('Open a table from the sidebar, or')).toBeVisible()
+    } finally {
+      await query(page, `DROP TABLE IF EXISTS trim.${table}`)
+    }
+  })
+
+  // The dialog is one file of its own: a visit that drops nothing never downloads it, and a drop
+  // downloads nothing else.
+  test('fetches the Drop dialog’s code when a menu first asks for it: one script', async ({
+    page,
+  }) => {
+    const scripts: string[] = []
+    page.on('request', (request) => {
+      if (request.resourceType() === 'script') scripts.push(new URL(request.url()).pathname)
+    })
+    await openMariaDb(page, 'Shop')
+    await (await menuOf(page, 'customers')).getByRole('menuitem', { name: 'Open' }).click()
+    expect(scripts).toHaveLength(1)
+    await (await menuOf(page, 'customers')).getByRole('menuitem', { name: 'Empty table…' }).click()
+    const dialog = page.getByRole('dialog', { name: 'Empty table' })
+    await expect(dialog.getByRole('radio', { name: 'Truncate' })).toBeChecked()
+    expect(scripts).toHaveLength(2)
+    expect(scripts[1]).toMatch(/\/assets\/DropDialog-[\w-]+\.js$/)
+    await dialog.getByRole('button', { name: 'Cancel' }).click()
+    await (await menuOf(page, 'customers')).getByRole('menuitem', { name: 'Drop table…' }).click()
+    await expect(
+      page.getByRole('dialog', { name: 'Drop table' }).getByRole('button', { name: 'Review' }),
+    ).toBeVisible()
+    expect(scripts).toHaveLength(2)
+  })
+
+  /** Whether the server lists the table `name` in `database`. */
+  const listed = async (page: Page, database: string, name: string) =>
+    (
+      await query(
+        page,
+        `SELECT COUNT(*) FROM information_schema.TABLES WHERE TABLE_SCHEMA = '${database}' AND TABLE_NAME = '${name}'`,
+      )
+    ).rows[0]![0] === '1'
+
+  /** Drops a table of a production connection from its ⋯, its name typed and the question answered. */
+  async function dropOnProduction(page: Page, name: string) {
+    await (await menuOf(page, name)).getByRole('menuitem', { name: 'Drop table…' }).click()
+    const dialog = page.getByRole('dialog', { name: 'Drop table' })
+    await dialog.getByRole('button', { name: 'Review' }).click()
+    await dialog.getByLabel('Name, to confirm').fill(name)
+    await dialog.getByRole('button', { name: 'Drop on production' }).click()
+    await page
+      .getByRole('alertdialog', { name: 'Drop on production?' })
+      .getByRole('button', { name: 'Drop on production' })
+      .click()
+    await expect(dialog.getByRole('heading', { name: 'Done' })).toBeVisible()
+    return dialog
+  }
+
+  test('asks production’s second question with the focus in it, by the keyboard alone: Escape closes the question alone, and Back asks for the name again', async ({
+    page,
+  }) => {
+    const table = `ask_${run}`
+    await query(page, `CREATE TABLE shop.${table} (id INT PRIMARY KEY)`)
+    try {
+      await openMariaDb(page, 'Shop')
+      await (await menuOf(page, table)).getByRole('menuitem', { name: 'Drop table…' }).click()
+      const dialog = page.getByRole('dialog', { name: 'Drop table' })
+      await dialog.getByRole('button', { name: 'Review' }).click()
+      const typed = dialog.getByLabel('Name, to confirm')
+      await typed.focus()
+      await page.keyboard.type(table)
+      await page.keyboard.press('Tab')
+      const back = dialog.getByRole('button', { name: 'Back' })
+      await expect(back).toBeFocused()
+      await page.keyboard.press('Tab')
+      const drop = dialog.getByRole('button', { name: 'Drop on production' })
+      await expect(drop).toBeFocused()
+      await page.keyboard.press('Enter')
+      const again = page.getByRole('alertdialog', { name: 'Drop on production?' })
+      const yes = again.getByRole('button', { name: 'Drop on production' })
+      const no = again.getByRole('button', { name: 'Cancel' })
+      await expect(yes).toBeFocused()
+      // Tab goes round the question's two buttons: nothing behind it takes the focus.
+      for (const next of [no, yes, no]) {
+        await page.keyboard.press('Tab')
+        await expect(next).toBeFocused()
+      }
+      await page.keyboard.press('Shift+Tab')
+      await expect(yes).toBeFocused()
+      await page.keyboard.press('Escape')
+      await expect(again).toHaveCount(0)
+      await expect(dialog).toBeVisible()
+      await expect(drop).toBeFocused()
+      // Asked again from there, Escape again closes the question alone.
+      await page.keyboard.press('Enter')
+      await expect(yes).toBeFocused()
+      await page.keyboard.press('Escape')
+      await expect(again).toHaveCount(0)
+      await expect(drop).toBeFocused()
+      await page.keyboard.press('Shift+Tab')
+      await expect(back).toBeFocused()
+      await page.keyboard.press('Enter')
+      const review = dialog.getByRole('button', { name: 'Review' })
+      await review.focus()
+      await page.keyboard.press('Enter')
+      await expect(dialog.getByRole('region', { name: 'Statement' })).toBeVisible()
+      // No question until the name is typed again.
+      await expect(again).toHaveCount(0)
+      await expect(typed).toHaveValue('')
+      await expect(drop).toBeDisabled()
+      await page.keyboard.press('Escape')
+      await expect(dialog).toHaveCount(0)
+      expect(await listed(page, 'shop', table)).toBe(true)
+    } finally {
+      await query(page, `DROP TABLE IF EXISTS shop.${table}`)
+    }
+  })
+
+  test('greys every Drop and Empty in another database of a pinned connection, with the server’s why', async ({
+    page,
+  }) => {
+    const database = `pin_${run}`
+    await query(page, `CREATE DATABASE ${database}`)
+    await query(page, `CREATE TABLE ${database}.t (id INT)`)
+    await query(page, `CREATE VIEW ${database}.v AS SELECT 1 AS one`)
+    try {
+      await openMariaDb(page, 'Shop (pinned)')
+      await page.getByLabel('Schema').selectOption(database)
+      const why = 'Connection "shop-pin" opens its own database only: it drops nothing in another.'
+      await page.getByRole('button', { name: 'More for the database' }).click()
+      const whole = page
+        .getByRole('menu', { name: `Database ${database}` })
+        .getByRole('menuitem', { name: 'Drop database…' })
+      await expect(whole).toHaveAttribute('aria-disabled', 'true')
+      await expect(whole).toHaveAccessibleDescription(why)
+      await page.keyboard.press('Escape')
+      let menu = await menuOf(page, 't')
+      for (const item of ['Empty table…', 'Drop table…']) {
+        const greyed = menu.getByRole('menuitem', { name: item })
+        await expect(greyed).toHaveAttribute('aria-disabled', 'true')
+        await expect(greyed).toHaveAccessibleDescription(why)
+      }
+      await expect(menu.getByRole('menuitem', { name: 'Open' })).not.toHaveAttribute(
+        'aria-disabled',
+      )
+      await page.keyboard.press('Escape')
+      menu = await menuOf(page, 'v')
+      await expect(menu.getByRole('menuitem', { name: 'Drop view…' })).toHaveAttribute(
+        'aria-disabled',
+        'true',
+      )
+      await expect(menu.getByRole('menuitem', { name: 'Drop view…' })).toHaveAccessibleDescription(
+        why,
+      )
+      await page.keyboard.press('Escape')
+      // In its own database, the grants decide.
+      await page.getByLabel('Schema').selectOption('shop')
+      menu = await menuOf(page, 'customers')
+      await expect(menu.getByRole('menuitem', { name: 'Drop table…' })).not.toHaveAttribute(
+        'aria-disabled',
+      )
+    } finally {
+      await query(page, `DROP DATABASE IF EXISTS ${database}`)
+    }
+  })
+
+  test('shows no count of rows from before an Empty', async ({ page }) => {
+    const table = `count_${run}`
+    await query(page, `CREATE TABLE trim.${table} (id INT PRIMARY KEY)`)
+    await query(page, `INSERT INTO trim.${table} VALUES (1), (2)`)
+    try {
+      await openMariaDb(page, 'Trim (delete only)')
+      await page.getByRole('button', { name: new RegExp(`^${table}`) }).click()
+      const status = page
+        .locator('.tab-body:not([hidden]) .bottombar span[aria-live=polite]')
+        .filter({ hasText: /^(Loading…|Rows|No rows)/ })
+      await page.getByRole('button', { name: 'Count', exact: true }).click()
+      await expect(status).toHaveText('Rows 1–2 of 2')
+      await (await menuOf(page, table)).getByRole('menuitem', { name: 'Empty table…' }).click()
+      const dialog = page.getByRole('dialog', { name: 'Empty table' })
+      await dialog.getByRole('button', { name: 'Review' }).click()
+      await dialog.getByLabel('Name, to confirm').fill(table)
+      await dialog.getByRole('button', { name: 'Empty', exact: true }).click()
+      await expect(dialog.getByRole('status')).toHaveText(
+        'The table is empty. The sidebar was read again.',
+      )
+      await dialog.getByRole('button', { name: 'Close' }).click()
+      // The count it had is gone with its rows: at most the server's guess, read again.
+      await expect(status).toHaveText(/^No rows( of ~\d+)?$/)
+    } finally {
+      await query(page, `DROP TABLE IF EXISTS trim.${table}`)
+    }
+  })
+
+  test('shows a name with a leading space or spaces in a row as it is, to be typed as shown', async ({
+    page,
+  }) => {
+    const database = `spaces_${run}`
+    // A name may start with a space, and hold spaces in a row; it can't end with one.
+    const names = [' lead', 'two  spaces']
+    await query(page, `CREATE DATABASE ${database}`)
+    for (const name of names) await query(page, `CREATE TABLE ${database}.\`${name}\` (id INT)`)
+    try {
+      await openMariaDb(page, 'Shop')
+      await page.getByLabel('Schema').selectOption(database)
+      const rows = page.getByRole('list', { name: 'Items' }).locator('.tree-row')
+      await expect(rows).toHaveCount(2)
+      const shownNames = await rows.locator('.name').allInnerTexts()
+      expect(shownNames.toSorted()).toEqual(names.toSorted())
+      for (const name of names) {
+        const each = rows.nth(shownNames.indexOf(name))
+        await each.hover()
+        await each.getByRole('button', { name: 'More' }).click()
+        await page.getByRole('menuitem', { name: 'Drop table…' }).click()
+        const dialog = page.getByRole('dialog', { name: 'Drop table' })
+        const review = dialog.getByRole('button', { name: 'Review' })
+        await expect(review).toBeEnabled()
+        expect(await dialog.getByRole('heading').innerText()).toBe(`Drop table “${name}”`)
+        await review.click()
+        const prompt = dialog.locator('label.confirm > span')
+        expect(await prompt.innerText()).toBe(`Type “${name}” to drop it`)
+        // What is between the quotes, typed as seen.
+        const seen = (await prompt.innerText()).slice('Type “'.length, -'” to drop it'.length)
+        await dialog.getByLabel('Name, to confirm').fill(seen)
+        await expect(dialog.getByRole('button', { name: 'Drop on production' })).toBeEnabled()
+        await dialog.getByRole('button', { name: 'Back' }).click()
+        await dialog.getByRole('button', { name: 'Cancel' }).click()
+        await expect(dialog).toHaveCount(0)
+      }
+    } finally {
+      await query(page, `DROP DATABASE IF EXISTS ${database}`)
+    }
+  })
+
+  test('shows a name that holds a line break on one line: its row, its tab and its dialog', async ({
+    page,
+  }) => {
+    const database = `breaks_${run}`
+    // MariaDB takes a line break in a name, and a line separator, at which Safari breaks a line
+    // even under nowrap: each is shown as a space. The spaces around them stay as they are.
+    await query(page, `CREATE DATABASE ${database}`)
+    await query(page, `CREATE TABLE ${database}.\`nl\nname\` (id INT)`)
+    await query(page, `CREATE TABLE ${database}.\`two  nl\nx\` (id INT)`)
+    await query(page, `CREATE TABLE ${database}.\`ls\u2028sep\` (id INT)`)
+    await query(page, `CREATE TABLE ${database}.plain (id INT)`)
+    try {
+      await openMariaDb(page, 'Shop')
+      await page.getByLabel('Schema').selectOption(database)
+      const rows = page.getByRole('list', { name: 'Items' }).locator('.tree-row')
+      await expect(rows).toHaveCount(4)
+      const height = async (locator: Locator) => (await locator.boundingBox())!.height
+      const plain = rows.filter({ hasText: 'plain' })
+      for (const shown of ['nl name', 'two  nl x', 'ls sep']) {
+        const each = rows.filter({ hasText: shown })
+        expect(await height(each), shown).toBe(await height(plain))
+        expect(await height(each.locator('.name')), shown).toBe(
+          await height(plain.locator('.name')),
+        )
+      }
+      expect((await rows.locator('.name').allInnerTexts()).toSorted()).toEqual([
+        'ls sep',
+        'nl name',
+        'plain',
+        'two  nl x',
+      ])
+      // Their tabs, beside another's.
+      await plain.locator('.tree-item').click()
+      const tabs = page.getByRole('tab')
+      for (const [i, shown] of ['nl name', 'ls sep'].entries()) {
+        await rows.filter({ hasText: shown }).locator('.tree-item').click()
+        await expect(tabs).toHaveCount(i + 2)
+        const title = tabs.last().locator('.title')
+        expect(await title.innerText()).toBe(shown)
+        expect(await height(title), shown).toBe(await height(tabs.first().locator('.title')))
+      }
+      // Its dialog's heading, beside another's.
+      const headingOf = async (shown: string) => {
+        const each = rows.filter({ hasText: shown })
+        await each.hover()
+        await each.getByRole('button', { name: 'More' }).click()
+        await page.getByRole('menuitem', { name: 'Drop table…' }).click()
+        const dialog = page.getByRole('dialog', { name: 'Drop table' })
+        const heading = dialog.getByRole('heading')
+        await expect(heading).toHaveText(`Drop table “${shown}”`)
+        const box = await height(heading)
+        await dialog.getByRole('button', { name: 'Cancel' }).click()
+        await expect(dialog).toHaveCount(0)
+        return box
+      }
+      expect(await headingOf('nl name')).toBe(await headingOf('plain'))
+    } finally {
+      await query(page, `DROP DATABASE IF EXISTS ${database}`)
+    }
+  })
+
+  test('offers Truncate and Delete as one group of radios, each named by its title alone', async ({
+    page,
+  }) => {
+    await openMariaDb(page, 'Shop')
+    await (await menuOf(page, 'customers')).getByRole('menuitem', { name: 'Empty table…' }).click()
+    const dialog = page.getByRole('dialog', { name: 'Empty table' })
+    const truncate = dialog.getByRole('radio', { name: 'Truncate' })
+    const remove = dialog.getByRole('radio', { name: 'Delete every row' })
+    await expect(remove).toHaveCount(1)
+    await expect(truncate).toHaveAccessibleName('Truncate')
+    await expect(remove).toHaveAccessibleName('Delete every row')
+    await expect(truncate).toHaveAccessibleDescription(/^Fast\./)
+    await expect(remove).toHaveAccessibleDescription(
+      /^A DELETE: slower on big tables, all or nothing\./,
+    )
+    await expect(truncate).toBeChecked()
+    await truncate.focus()
+    await page.keyboard.press('ArrowDown')
+    await expect(remove).toBeChecked()
+    await expect(remove).toBeFocused()
+    await page.keyboard.press('ArrowUp')
+    await expect(truncate).toBeChecked()
+    await dialog.getByRole('button', { name: 'Cancel' }).click()
+  })
+
+  test('opens a menu with no room below its ⋯ above it, clear of the ⋯', async ({ page }) => {
+    const database = `flip_${run}`
+    await query(page, `CREATE DATABASE ${database}`)
+    for (let i = 1; i <= 20; i++) {
+      await query(page, `CREATE TABLE ${database}.t${String(i).padStart(2, '0')} (id INT)`)
+    }
+    try {
+      await page.setViewportSize({ width: 900, height: 420 })
+      await openMariaDb(page, 'Shop')
+      await page.getByLabel('Schema').selectOption(database)
+      const last = row(page, 't20')
+      await last.scrollIntoViewIfNeeded()
+      await last.hover()
+      const more = last.getByRole('button', { name: 'More' })
+      await more.click()
+      const menu = page.getByRole('menu', { name: 't20' })
+      await expect(menu).toBeVisible()
+      const button = (await more.boundingBox())!
+      const box = (await menu.boundingBox())!
+      expect(box.y).toBeLessThan(button.y)
+      expect(box.y + box.height).toBeLessThanOrEqual(button.y + 0.5)
+      // Nothing covers the ⋯: a second click reaches it.
+      await more.click({ timeout: 5_000 })
+      await expect(menu).toBeVisible()
+    } finally {
+      await query(page, `DROP DATABASE IF EXISTS ${database}`)
+    }
+  })
+
+  test('hands the focus to the next row once a table is dropped, else the one before, else the database’s ⋯', async ({
+    page,
+  }) => {
+    const database = `focus_${run}`
+    await query(page, `CREATE DATABASE ${database}`)
+    for (const name of ['a', 'b', 'c'])
+      await query(page, `CREATE TABLE ${database}.${name} (id INT)`)
+    try {
+      await openMariaDb(page, 'Shop')
+      await page.getByLabel('Schema').selectOption(database)
+      const item = (name: string) =>
+        row(page, name).getByRole('button', { name: new RegExp(`^${name}`) })
+      for (const [name, next] of [
+        ['b', item('c')],
+        ['c', item('a')],
+        ['a', page.getByRole('button', { name: 'More for the database' })],
+      ] as const) {
+        const dialog = await dropOnProduction(page, name)
+        await dialog.getByRole('button', { name: 'Close' }).click()
+        await expect(dialog).toHaveCount(0)
+        await expect(next).toBeFocused()
+      }
+    } finally {
+      await query(page, `DROP DATABASE IF EXISTS ${database}`)
+    }
+  })
+
+  test('closes the Export menu alone on Escape, the name typed kept', async ({ page }) => {
+    await openMariaDb(page, 'Shop')
+    await (await menuOf(page, 'customers')).getByRole('menuitem', { name: 'Drop table…' }).click()
+    const dialog = page.getByRole('dialog', { name: 'Drop table' })
+    await dialog.getByRole('button', { name: 'Review' }).click()
+    await dialog.getByLabel('Name, to confirm').fill('custom')
+    await dialog.getByRole('button', { name: 'Export' }).click()
+    const formats = page.getByRole('menu', { name: 'Export as' })
+    await expect(formats).toBeVisible()
+    await page.keyboard.press('Escape')
+    await expect(formats).toHaveCount(0)
+    await expect(dialog).toBeVisible()
+    await expect(dialog.getByLabel('Name, to confirm')).toHaveValue('custom')
+    await page.keyboard.press('Escape')
+    await expect(dialog).toHaveCount(0)
+  })
+
+  test('closes the tab of a table the sidebar no longer lists after a lost answer, and says why', async ({
+    page,
+  }) => {
+    const table = `lost_${run}`
+    const kept = `kept_${run}`
+    await query(page, `CREATE TABLE shop.${table} (id INT)`)
+    await query(page, `CREATE TABLE shop.${kept} (id INT)`)
+    // The run reaches the server, which drops the table; its answer never reaches the page.
+    await page.route('**/api/drop', async (route) => {
+      if (!JSON.parse(route.request().postData() ?? '{}').plan) return route.continue()
+      await route.fetch()
+      await route.abort('connectionreset')
+    })
+    try {
+      await openMariaDb(page, 'Shop')
+      await page.getByRole('button', { name: new RegExp(`^${kept}`) }).click()
+      await page.getByRole('button', { name: new RegExp(`^${table}`) }).click()
+      const dialog = await dropOnProduction(page, table)
+      await expect(dialog.getByRole('list', { name: 'Statement run' })).toContainText(
+        'In doubt: whether it ran isn’t known',
+      )
+      await expect(dialog.getByRole('status')).toHaveText(
+        'The answer was lost: the statement may have run, or may be running still. The sidebar was read again, and no longer lists the table: its tab closed.',
+      )
+      await dialog.getByRole('button', { name: 'Close' }).click()
+      await expect(page.getByRole('tab', { name: new RegExp(table) })).toHaveCount(0)
+      await expect(page.getByRole('tab', { name: new RegExp(kept) })).toBeVisible()
+    } finally {
+      await query(page, `DROP TABLE IF EXISTS shop.${table}`)
+      await query(page, `DROP TABLE IF EXISTS shop.${kept}`)
+    }
+  })
+
+  test('shows no row in the panel of a tab that has closed, by its ✕ or by a drop', async ({
+    page,
+  }) => {
+    const table = `panel_${run}`
+    await query(page, `CREATE TABLE shop.${table} (id INT PRIMARY KEY, v VARCHAR(10))`)
+    await query(page, `INSERT INTO shop.${table} VALUES (1, 'alpha'), (2, 'beta')`)
+    try {
+      await openMariaDb(page, 'Shop')
+      await page.getByRole('button', { name: 'Row panel' }).click()
+      const panel = page.getByRole('complementary', { name: 'Row' })
+      const choose = async () => {
+        await page.getByRole('button', { name: new RegExp(`^${table}`) }).click()
+        await grid(page, `shop.${table}`).getByRole('gridcell', { name: 'beta' }).click()
+        await expect(panel).toContainText('beta')
+      }
+      await choose()
+      await page.getByRole('button', { name: `Close ${table}` }).click()
+      await expect(panel).toContainText('Select a row to see its fields.')
+      await choose()
+      const dialog = await dropOnProduction(page, table)
+      await dialog.getByRole('button', { name: 'Close' }).click()
+      await expect(page.getByRole('tab', { name: new RegExp(table) })).toHaveCount(0)
+      await expect(panel).toContainText('Select a row to see its fields.')
+    } finally {
+      await query(page, `DROP TABLE IF EXISTS shop.${table}`)
+    }
+  })
+
+  test('reads what goes again, and shows its Review anew, where it changed since the Review', async ({
+    page,
+  }) => {
+    const table = `changed_${run}`
+    await query(page, `CREATE TABLE trim.${table} (id INT PRIMARY KEY)`)
+    let facts = 0
+    page.on('request', (request) => {
+      if (/\/api\/drop-options\?.*facts=1/.test(request.url())) facts += 1
+    })
+    // The first plan is changed on its way, as one built from what the server had then would be.
+    let changed = false
+    await page.route('**/api/drop', async (route) => {
+      if (changed || !JSON.parse(route.request().postData() ?? '{}').dryRun) {
+        return route.continue()
+      }
+      changed = true
+      const response = await route.fetch()
+      const plan = (await response.json()) as { plan: string }
+      const other = plan.plan.startsWith('0') ? '1' : '0'
+      await route.fulfill({ response, json: { ...plan, plan: `${other}${plan.plan.slice(1)}` } })
+    })
+    try {
+      await openMariaDb(page, 'Trim (delete only)')
+      await (await menuOf(page, table)).getByRole('menuitem', { name: 'Empty table…' }).click()
+      const dialog = page.getByRole('dialog', { name: 'Empty table' })
+      await dialog.getByRole('button', { name: 'Review' }).click()
+      await dialog.getByLabel('Name, to confirm').fill(table)
+      await dialog.getByRole('button', { name: 'Empty', exact: true }).click()
+      await expect(dialog.getByRole('status').filter({ hasText: 'changed' })).toHaveText(
+        'What goes has changed since the Review, so it was read again: this is what the server would run now.',
+      )
+      expect(facts).toBe(2)
+      await expect(dialog.getByLabel('Name, to confirm')).toHaveValue('')
+      await dialog.getByLabel('Name, to confirm').fill(table)
+      await dialog.getByRole('button', { name: 'Empty', exact: true }).click()
+      await expect(dialog.getByRole('heading', { name: 'Done' })).toBeVisible()
+    } finally {
+      await query(page, `DROP TABLE IF EXISTS trim.${table}`)
+    }
   })
 })

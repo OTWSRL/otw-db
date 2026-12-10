@@ -22,7 +22,8 @@ export interface Workspace {
   /** What tabs and history are kept under: the connection, and the database when not its own. */
   scope: string
   log(entry: Omit<LogEntry, 'at'>): void
-  showRow(row: ShownRow | null): void
+  /** Shows the row a tab's grid has selected in the panel, until that tab closes. */
+  showRow(tab: string, row: ShownRow | null): void
   /** Bumped by ⌘R: tabs reload what they show. */
   refreshKey: number
   /** Bumped by ⌘F: the active table tab opens its filter bar. */

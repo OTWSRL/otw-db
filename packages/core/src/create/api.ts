@@ -1,4 +1,3 @@
-import { createHash } from 'node:crypto'
 import { DbAdminError } from '../errors.ts'
 import {
   allows,
@@ -13,6 +12,15 @@ import {
   type GrantReading,
   type Privileges,
 } from '../import/grants.ts'
+import {
+  close,
+  pinnedTo as pinOf,
+  PLAN,
+  planOf,
+  send,
+  takePlace,
+  type Words,
+} from '../statements.ts'
 import type {
   Access,
   AuditEvent,
@@ -78,16 +86,6 @@ export interface CreateContext {
   timeoutMs: number
 }
 
-/** Where the process keeps how many creates run on each connection, for every copy of this code. */
-const REGISTRY = Symbol.for('otw-db.creates')
-/** Creates that run at once on one connection, all viewers together. */
-const AT_ONCE = 2
-/** A plan: a SHA-256, in hex. */
-const PLAN = /^[0-9a-f]{64}$/
-/** "Query execution was interrupted": the kill at the time limit, after which it isn't known what ran. */
-const INTERRUPTED = 1317
-/** The client's "Lost connection to MySQL server during query". */
-const LOST = 2013
 /**
  * What a table's run adds to its own session's sql_mode, the rest kept (NO_BACKSLASH_ESCAPES,
  * ANSI_QUOTES): a server whose own isn't strict makes what the tool didn't foresee otherwise,
@@ -206,7 +204,7 @@ export async function create(
         ? table.tableMake(fields)
         : sql.databaseMake(fields)
   const asked = requestOf(body, make, sql)
-  const release = takePlace(ctx)
+  const release = takePlace(ctx.connection, 'creates', 'create-limit')
   try {
     const facts = await readFacts(ctx.db, ctx.timeoutMs, { names: namesIn(make) })
     const built: Built =
@@ -298,14 +296,7 @@ function namesIn(make: CreateMake): string[] {
  * names none); null where the connection isn't pinned.
  */
 function pinnedTo(ctx: CreateContext): string | null {
-  if (ctx.connection.databases !== 'one') return null
-  try {
-    return decodeURIComponent(
-      new URL(ctx.connection.url.replace(/^mariadb:/i, 'mysql:')).pathname.slice(1),
-    )
-  } catch {
-    return ''
-  }
+  return pinOf(ctx.connection)
 }
 
 /**
@@ -413,38 +404,6 @@ function requestOf(
   return { dryRun, plan, password: make.kind === 'user' ? sql.passwordOf(password) : null }
 }
 
-/** What a run sends back, and the statements built for it must have. */
-function planOf(statements: readonly string[]): string {
-  return createHash('sha256').update(JSON.stringify(statements)).digest('hex')
-}
-
-/**
- * Takes one of the connection's places for a create, or refuses; the answer gives it back,
- * once. Two createDbAdmins may give one name to two servers: a place is one server's.
- */
-function takePlace(ctx: CreateContext): () => void {
-  const running = ((globalThis as { [REGISTRY]?: Map<string, number> })[REGISTRY] ??= new Map())
-  const url = createHash('sha256').update(ctx.connection.url).digest('hex')
-  const key = JSON.stringify([ctx.connection.name, url])
-  const taken = running.get(key) ?? 0
-  if (taken >= AT_ONCE) {
-    throw new DbAdminError(
-      `Connection "${ctx.connection.name}" has ${taken} creates running, the most it takes at once. Try again in a moment.`,
-      409,
-      'create-limit',
-    )
-  }
-  running.set(key, taken + 1)
-  let held = true
-  return () => {
-    if (!held) return
-    held = false
-    const left = (running.get(key) ?? 1) - 1
-    if (left > 0) running.set(key, left)
-    else running.delete(key)
-  }
-}
-
 /**
  * Logs every statement as it is sent, then sends them in order on a connection of their own,
  * stopping at the first that isn't known to have run; logs each outcome; and reads the database
@@ -486,13 +445,9 @@ async function run(
   // In the log before the first is sent: what ran is never more than what it says.
   await log(ctx, start, logged.map((s) => `${s};\n`).join(''))
   // Sent from here: the answer is what became of each statement, whatever fails after.
-  const { outcomes, unsent } = await send(
-    importer,
-    statements,
-    sending,
-    secret?.at ?? -1,
-    ctx.timeoutMs,
-  )
+  // The password's statement is answered for in the tool's own words: the server's quote it.
+  const words = new Map<number, Words>(secret ? [[secret.at, passwordWords]] : [])
+  const { outcomes, unsent } = await send(importer, statements, sending, ctx.timeoutMs, words)
   const refused = outcomes.find((outcome) => outcome.error)?.error
   await logEnd(
     ctx,
@@ -598,79 +553,9 @@ async function readBack(
   }
 }
 
-/**
- * The statements in order on an import's connection, each one query: `sending[i]` sent, and
- * answered for as `shown[i]`. The first that the server refused, or that may or may not have
- * run, is the last sent. It never throws: a statement with no answer is in doubt, and one the
- * importer refused to send, its connection gone before it, is not run. `unsent` says why that
- * one wasn't sent.
- */
-async function send(
-  importer: Importer,
-  shown: string[],
-  sending: string[],
-  secret: number,
-  timeoutMs: number,
-): Promise<{ outcomes: CreateOutcome[]; unsent?: string }> {
-  const outcomes: CreateOutcome[] = []
-  let unsent: string | undefined
-  try {
-    for (const [i, statement] of shown.entries()) {
-      if (unsent !== undefined || outcomes.some((outcome) => outcome.state !== 'ran')) {
-        outcomes.push({ statement, state: 'not-run' })
-        continue
-      }
-      try {
-        outcomes.push(await sent(importer, statement, sending[i]!, i === secret, timeoutMs))
-      } catch (error) {
-        unsent = (error as Error).message
-        outcomes.push({ statement, state: 'not-run' })
-      }
-    }
-  } finally {
-    await close(importer)
-  }
-  return unsent === undefined ? { outcomes } : { outcomes, unsent }
-}
-
-/**
- * One statement's outcome: whatever the server answered, or in doubt where it couldn't. Of the
- * statement that holds a password, the error's number and SQLSTATE alone are kept, with the
- * tool's own words for it. It throws only where the importer sent nothing (its error says
- * `unsent`): the server changed nothing, and it is not run.
- */
-async function sent(
-  importer: Importer,
-  shown: string,
-  sending: string,
-  secret: boolean,
-  timeoutMs: number,
-): Promise<CreateOutcome> {
-  try {
-    const result = await importer.run(sending, { timeoutMs })
-    if (!result.error) return { statement: shown, state: 'ran' }
-    const { errno, code, message } = result.error
-    const state = errno === INTERRUPTED ? 'in-doubt' : 'refused'
-    const words = !secret
-      ? message
-      : state === 'in-doubt'
-        ? passwordDoubt(errno)
-        : passwordError(errno)
-    return { statement: shown, state, error: { errno, code, message: words } }
-  } catch (error) {
-    if ((error as { unsent?: unknown } | null)?.unsent === true) throw error
-    // No answer came: the connection went under it.
-    const message = secret ? passwordDoubt(LOST) : (error as Error).message
-    return { statement: shown, state: 'in-doubt', error: { errno: LOST, code: 'HY000', message } }
-  }
-}
-
-/** Closes a create's connection; a close that fails is logged, as nothing waits on it. */
-async function close(importer: Importer): Promise<void> {
-  await importer.end().catch((error: unknown) => {
-    console.error('otw-db: a create’s connection could not be closed', error)
-  })
-}
+/** A refusal of the statement that holds a password, or its doubt, in the tool's own words. */
+const passwordWords: Words = (errno, state) =>
+  state === 'in-doubt' ? passwordDoubt(errno) : passwordError(errno)
 
 /** The end of a run in the audit log: each statement's outcome, and the first refusal. */
 function logEnd(

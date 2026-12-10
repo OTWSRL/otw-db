@@ -152,3 +152,38 @@ describe('saved tabs', () => {
     expect(() => saveTabs('main', EMPTY_TABS, throwing)).not.toThrow()
   })
 })
+
+describe('closing the tabs of what is gone', () => {
+  const opened = () =>
+    run(
+      { type: 'open-table', schema: 'shop', table: 'orders' },
+      { type: 'open-table', schema: 'shop', table: 'items' },
+      { type: 'new-query', sql: 'SELECT 1' },
+      { type: 'open-table', schema: 'blog', table: 'orders' },
+      { type: 'open-table', schema: 'shop', table: 'logs' },
+    )
+
+  it('closes a table’s tab, in its own database alone, and the next shows', () => {
+    const state = tabsReducer(opened(), { type: 'close-tables', schema: 'shop', tables: ['logs'] })
+    expect(state.tabs.map((t) => t.id)).toEqual([
+      'table:shop.orders',
+      'table:shop.items',
+      'query:1',
+      'table:blog.orders',
+    ])
+    expect(state.active).toBe('table:blog.orders')
+  })
+
+  it('closes every tab of a database, or all but what is left in it, and no SQL editor', () => {
+    const all = tabsReducer(opened(), { type: 'close-tables', schema: 'shop' })
+    expect(all.tabs.map((t) => t.id)).toEqual(['query:1', 'table:blog.orders'])
+    const left = tabsReducer(opened(), { type: 'close-tables', schema: 'shop', keep: ['items'] })
+    expect(left.tabs.map((t) => t.id)).toEqual(['table:shop.items', 'query:1', 'table:blog.orders'])
+    expect(left.active).toBe('table:blog.orders')
+  })
+
+  it('changes nothing where no tab is of what is gone', () => {
+    const state = opened()
+    expect(tabsReducer(state, { type: 'close-tables', schema: 'depot' })).toBe(state)
+  })
+})

@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest'
-import { shown } from '../src/import/clean.ts'
+import { oneLine, shown } from '../src/clean.ts'
 
 /** The character that stands in for one that isn't shown. */
 const R = '\ufffd'
@@ -83,5 +83,18 @@ describe('text from a file, as it is shown', () => {
     for (let i = 0; i < 1_000; i += 1) shown(text, 80)
     expect(performance.now() - start).toBeLessThan(1_000)
     expect(shown(text, 80)).toBe(`${R.repeat(80)}…`)
+  })
+})
+
+describe('a name on one line, as the sidebar’s rows and the tabs show it', () => {
+  it('has each line’s end shown as a space, a CR LF as one', () => {
+    expect(oneLine('nl\nname')).toBe('nl name')
+    expect(oneLine('a\r\nb\rc\vd\fe\u0085f\u2028g\u2029h')).toBe('a b c d e f g h')
+  })
+
+  it('keeps everything else as it is: spaces, a tab, what isn’t shown elsewhere', () => {
+    for (const text of [' lead', 'two  spaces', 'a\tb', 'zero\u200bwidth', 'plain']) {
+      expect(oneLine(text)).toBe(text)
+    }
   })
 })

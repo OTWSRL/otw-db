@@ -1,4 +1,5 @@
 import { useEffect, useRef } from 'react'
+import { oneLine } from '../clean.ts'
 import type { Tab } from '../tabs.ts'
 import { Icon, kindIcon } from '../ui/icons.tsx'
 import type { LogEntry, ShownRow } from './context.ts'
@@ -22,7 +23,7 @@ export function TabBar({
   return (
     <div className="tabbar" role="tablist" aria-label="Open tabs">
       {tabs.map((tab) => {
-        const title = tab.kind === 'table' ? tab.table : tab.title
+        const title = tab.kind === 'table' ? oneLine(tab.table) : tab.title
         return (
           <div
             key={tab.id}

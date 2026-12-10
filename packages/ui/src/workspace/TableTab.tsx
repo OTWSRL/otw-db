@@ -28,6 +28,8 @@ import { StructureView } from './StructureView.tsx'
 const PAGE_SIZES = [100, 300, 1000] as const
 
 interface Props {
+  /** Its tab's id. */
+  id: string
   schema: string
   table: string
   summary: TableSummary | undefined
@@ -38,7 +40,7 @@ interface Props {
 }
 
 /** A table's tab: its rows a page at a time, filtered and sorted, or its structure. */
-export function TableTab({ schema, table, summary, active, view, onView: setView }: Props) {
+export function TableTab({ id, schema, table, summary, active, view, onView: setView }: Props) {
   const { api, connection, log, showRow, refreshKey, filterKey } = useWorkspace()
   const [detail, setDetail] = useState<TableDetail | null>(null)
   const [result, setResult] = useState<ResultSet | null>(null)
@@ -50,7 +52,11 @@ export function TableTab({ schema, table, summary, active, view, onView: setView
   const [sort, setSort] = useState<Sort | null>(null)
   const [drafts, setDrafts] = useState<DraftFilter[] | null>(null)
   const [filters, setFilters] = useState<Filter[]>([])
-  const [count, setCount] = useState<number | null>(null)
+  /**
+   * What Count counted, and at which refresh: once the tab is read again (after an Empty, say),
+   * that number is of rows that may be gone, and the server's guess shows instead.
+   */
+  const [count, setCount] = useState<{ rows: number; at: number } | null>(null)
   const [selected, setSelected] = useState<Cell | null>(null)
   const [focusFilters, setFocusFilters] = useState(0)
   const [staged, setStaged] = useState<Staged>(NOTHING_STAGED)
@@ -160,10 +166,10 @@ export function TableTab({ schema, table, summary, active, view, onView: setView
   useEffect(() => {
     if (!active) return
     const row = selected ? shown[selected.row] : undefined
-    showRow(row ? { columns: gridColumns, values: row } : null)
+    showRow(id, row ? { columns: gridColumns, values: row } : null)
     // shown and gridColumns follow from result, staged and detail.
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [active, result, staged, detail, selected, showRow])
+  }, [id, active, result, staged, detail, selected, showRow])
 
   function stage(action: StagedAction) {
     setUndo((u) => [...u.slice(-99), staged])
@@ -294,7 +300,8 @@ export function TableTab({ schema, table, summary, active, view, onView: setView
   async function countRows() {
     const started = performance.now()
     try {
-      setCount(await api.count({ connection: connection.name, schema, table, filters }))
+      const rows = await api.count({ connection: connection.name, schema, table, filters })
+      setCount({ rows, at: refreshKey })
       log({
         statement: `SELECT count(*) FROM ${name}${filters.length ? ' WHERE …' : ''}`,
         durationMs: Math.round(performance.now() - started),
@@ -305,7 +312,8 @@ export function TableTab({ schema, table, summary, active, view, onView: setView
   }
 
   const columns = detail?.columns.map((c) => c.name) ?? []
-  const shownCount = count ?? (filters.length ? null : (summary?.estimatedRows ?? null))
+  const counted = count?.at === refreshKey ? count.rows : null
+  const shownCount = counted ?? (filters.length ? null : (summary?.estimatedRows ?? null))
   const rows = loaded
 
   return (
@@ -428,7 +436,7 @@ export function TableTab({ schema, table, summary, active, view, onView: setView
                   ? `Rows ${(offset + 1).toLocaleString()}–${(offset + rows.length).toLocaleString()}`
                   : 'No rows'}
               {shownCount !== null &&
-                ` of ${count === null ? '~' : ''}${shownCount.toLocaleString()}`}
+                ` of ${counted === null ? '~' : ''}${shownCount.toLocaleString()}`}
             </span>
             <button type="button" className="button" onClick={countRows}>
               Count

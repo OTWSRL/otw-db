@@ -167,6 +167,7 @@ describe('createDbAdmin', () => {
           backup: false,
           import: false,
           create: false,
+          drop: false,
           script: false,
         },
         maxRows: 1_000,

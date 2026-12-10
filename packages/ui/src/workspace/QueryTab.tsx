@@ -263,8 +263,8 @@ export function QueryTab({
   useEffect(() => {
     if (!active) return
     const row = result && selected ? result.rows[selected.row] : undefined
-    showRow(row && result ? { columns: result.columns, values: row } : null)
-  }, [active, result, selected, showRow])
+    showRow(id, row && result ? { columns: result.columns, values: row } : null)
+  }, [id, active, result, selected, showRow])
 
   function drag(event: ReactMouseEvent) {
     event.preventDefault()

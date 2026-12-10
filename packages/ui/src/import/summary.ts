@@ -6,7 +6,7 @@ import {
   type ImportFailedLine,
 } from '@otwdesign/db-core/import'
 import type { ImportCheck, Listed, SessionReading, TableCount, Unsent } from './check.ts'
-import { shown } from './clean.ts'
+import { shown } from '../clean.ts'
 import type { StatementKind } from './head.ts'
 import type { SplitMode } from './lex.ts'
 import type {

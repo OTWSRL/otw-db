@@ -1,5 +1,13 @@
 # @otwdesign/db
 
+## 1.8.0
+
+### Patch Changes
+
+- Updated dependencies [fe19c82]
+  - @otwdesign/db-core@1.8.0
+  - @otwdesign/db-node@1.8.0
+
 ## 1.7.0
 
 ### Patch Changes

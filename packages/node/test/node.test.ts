@@ -6,6 +6,15 @@ import { createDbAdmin, type DbAdmin } from '@otwdesign/db-core'
 import { main, startServer, type RunningServer } from '../src/cli.ts'
 import { toNodeHandler } from '../src/index.ts'
 
+// The page is core's to make from the browser app's files; here it's asked only that the view
+// reaches it. A stand-in for the app, so these tests need no build of it (CI's check has none).
+vi.mock('@otwdesign/db-ui', () => ({
+  assets: {
+    index: '<meta name="otw-db" content="%OTW_DB_CONFIG%">',
+    files: {},
+  },
+}))
+
 const url = inject('postgresUrl')
 const HEADERS = { 'x-db-admin': '1', authorization: 'Bearer ok' }
 

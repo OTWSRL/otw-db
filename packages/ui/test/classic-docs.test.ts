@@ -1,4 +1,4 @@
-import { readFileSync } from 'node:fs'
+import { existsSync, readFileSync } from 'node:fs'
 import { describe, expect, it } from 'vitest'
 
 /*
@@ -9,6 +9,10 @@ import { describe, expect, it } from 'vitest'
 const repo = new URL('../../../', import.meta.url)
 const read = (path: string) => readFileSync(new URL(path, repo), 'utf8')
 
+/** The changeset, while there is one: a release takes it into the packages' changelogs. */
+const changeset = () =>
+  existsSync(new URL('.changeset/classic-view.md', repo)) ? read('.changeset/classic-view.md') : ''
+
 /** The lines of `text` longer than 100 characters, with their numbers. */
 const long = (text: string, first = 1) =>
   text
@@ -17,12 +21,12 @@ const long = (text: string, first = 1) =>
 
 describe('what is written of Classic view', () => {
   it('wraps at 100 columns in the changeset', () => {
-    expect(long(read('.changeset/classic-view.md'))).toEqual([])
+    expect(long(changeset())).toEqual([])
   })
 
   it('gives a size in the changeset, if any, as about so much: no figure that goes stale', () => {
     // A release note stays as it was released, while the script grows with each change after it.
-    const unsaid = read('.changeset/classic-view.md').replace(/\(about [^)]*\)/g, '')
+    const unsaid = changeset().replace(/\(about [^)]*\)/g, '')
     expect(unsaid.match(/[^.\n]*\d[\d.,]* ?[KM]B[^.\n]*/g) ?? []).toEqual([])
   })
 

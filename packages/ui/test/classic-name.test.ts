@@ -1,5 +1,5 @@
 import { createHash } from 'node:crypto'
-import { readdirSync, readFileSync } from 'node:fs'
+import { existsSync, readdirSync, readFileSync } from 'node:fs'
 import { describe, expect, it } from 'vitest'
 
 /*
@@ -36,7 +36,8 @@ const OWN = [
   'packages/ui/src/view.ts',
   'packages/ui/src/workspace/ClassicOnDemand.tsx',
   'e2e/classic.spec.ts',
-  '.changeset/classic-view.md',
+  // While there is one: a release takes it into the packages' changelogs, read below.
+  ...['.changeset/classic-view.md'].filter((path) => existsSync(new URL(path, repo))),
 ]
 
 /** A Markdown file's section under `heading`, to the next heading of its level or above. */
@@ -69,6 +70,7 @@ describe('Classic view’s name', () => {
       section(plan, 'Classic view'),
       ...ofClassic(read('packages/ui/README.md')),
       ...ofClassic(read('packages/core/README.md')),
+      ...ofClassic(read('packages/ui/CHANGELOG.md')),
       // The option's own words, as a host's editor shows them.
       option![1]!,
     ]

@@ -43,6 +43,7 @@ import {
   type Over as OverProps,
 } from '../import/summary.ts'
 import { ConfirmDialog } from '../ui/Dialog.tsx'
+import { useNames } from './context.ts'
 import { useHistoryHeld, useLeavingWarning } from './DialogOnDemand.tsx'
 
 export interface ImportDialogProps {
@@ -147,12 +148,15 @@ export function ImportDialog({
   onImported,
   onClose,
 }: ImportDialogProps) {
+  const names = useNames()
   const readOnly = connection.access === 'read'
   /** As it was when the dialog opened: the workspace may learn its database's name later. */
   const [preferred] = useState(shownDatabase)
   const [options, setOptions] = useState<ImportOptions | null>(null)
   const [loadError, setLoadError] = useState<string | null>(null)
   const [database, setDatabase] = useState('')
+  /** The database chosen, as the view shows names from the server. */
+  const chosen = names.name(database)
   const [file, setFile] = useState<File | null>(null)
   const [checked, setChecked] = useState<Checked | null>(null)
   const [typed, setTyped] = useState('')
@@ -888,7 +892,7 @@ export function ImportDialog({
         >
           <p>
             <strong>{connection.label}</strong> is tagged production. The file’s{' '}
-            {count(checked?.check.statements ?? 0, 'statement')} run on <strong>{database}</strong>,
+            {count(checked?.check.statements ?? 0, 'statement')} run on <strong>{chosen}</strong>,
             and what ran can’t be undone.
           </p>
         </ConfirmDialog>
@@ -941,6 +945,7 @@ function Choice({
   onChoose(next: { database?: string; file?: File | null }): void
   onEndOpen(): void
 }) {
+  const names = useNames()
   const { current } = options
   const open = !mine && current !== null && OPEN_STATES.has(current.state)
   /** Being ended, from here or by the server: there is nothing to end any more. */
@@ -948,7 +953,7 @@ function Choice({
   return (
     <>
       <p className="muted">
-        {options.product} {options.version}
+        {names.name(options.product)} {names.name(options.version)}
       </p>
       {open && (
         <div className="notice warning" role="group" aria-label="Import open elsewhere">
@@ -981,7 +986,7 @@ function Choice({
           >
             {options.databases.map(({ name }) => (
               <option key={name} value={name}>
-                {name}
+                {names.name(name)}
               </option>
             ))}
           </select>
@@ -1087,6 +1092,9 @@ function Summary({
   disabled: boolean
   rest?: Reread
 }) {
+  const names = useNames()
+  /** The database chosen, as the view shows names from the server. */
+  const named = names.name(database)
   const { check, existing, mode, again } = checked
   const privileges = options.databases.find((d) => d.name === database)?.privileges ?? null
   const missing = missingPrivileges(check.kinds, privileges)
@@ -1103,7 +1111,7 @@ function Summary({
         disabled={disabled || refused}
         onChange={(e) => onAgree(e.target.checked)}
       />
-      <span>Run them too, outside {database}</span>
+      <span>Run them too, outside {named}</span>
     </label>
   )
   return (
@@ -1124,7 +1132,7 @@ function Summary({
       {away !== undefined && (
         <div className="notice warning">
           The import’s session has {away === null ? 'no database' : shown(away, 64)} selected, not{' '}
-          {database}: the statements from {number(check.from)} on that name no database run there.
+          {named}: the statements from {number(check.from)} on that name no database run there.
           {check.leaves.total === 0 && agree}
         </div>
       )}
@@ -1147,7 +1155,7 @@ function Summary({
       )}
       {found && found.total > 0 && (
         <div className="notice warning">
-          {database} already holds {count(found.total, 'table')} the file makes or drops:
+          {named} already holds {count(found.total, 'table')} the file makes or drops:
           <ul>
             {found.first.map((clash) => (
               <li key={clash.name}>
@@ -1159,7 +1167,7 @@ function Summary({
       )}
       {!existing && (
         <p className="muted">
-          What {database} holds couldn’t be listed, so the tables the file would clash with aren’t
+          What {named} holds couldn’t be listed, so the tables the file would clash with aren’t
           shown.
         </p>
       )}
@@ -1170,7 +1178,7 @@ function Summary({
       )}
       {missing && missing.length > 0 && (
         <div className="notice warning">
-          By its grants, the connection’s login may not run all of this in {database}:
+          By its grants, the connection’s login may not run all of this in {named}:
           <ul>
             {missing.map((m) => (
               <li key={m.privilege}>
@@ -1184,7 +1192,7 @@ function Summary({
       {wide > 0 && (
         <div className="notice warning">
           {count(wide, 'statement')} {wide === 1 ? 'acts' : 'act'} on the whole server, not on{' '}
-          {database}: {serverWide(check.kinds)}.
+          {named}: {serverWide(check.kinds)}.
         </div>
       )}
       {check.unsent.total > 0 && (
@@ -1203,7 +1211,7 @@ function Summary({
       {check.leaves.total > 0 && (
         <div className="notice warning">
           {count(check.leaves.total, 'statement')} {check.leaves.total === 1 ? 'leaves' : 'leave'}{' '}
-          {database}:
+          {named}:
           <ul>
             {check.leaves.first.map((l) => (
               <li key={l.n}>
@@ -1220,24 +1228,32 @@ function Summary({
       {!refused && check.statements > 0 && (
         <>
           <div className="notice warning">
-            {options.product} can’t undo an import. What ran stays if it stops partway.
+            {names.name(options.product)} can’t undo an import. What ran stays if it stops partway.
           </div>
-          {!rest && (
-            <label className="confirm">
-              <span>
-                Type <strong>{database}</strong> to import into it
-              </span>
-              <input
-                className="input"
-                aria-label="Database name, to confirm"
-                value={typed}
-                disabled={disabled}
-                autoComplete="off"
-                spellCheck={false}
-                onChange={(e) => onType?.(e.target.value)}
-              />
-            </label>
-          )}
+          {!rest &&
+            // Where the view shows a name other than it is (Classic's, cleaned), it can't be typed.
+            (named === database ? (
+              <label className="confirm">
+                <span>
+                  Type <strong>{named}</strong> to import into it
+                </span>
+                <input
+                  className="input"
+                  aria-label="Database name, to confirm"
+                  value={typed}
+                  disabled={disabled}
+                  autoComplete="off"
+                  spellCheck={false}
+                  onChange={(e) => onType?.(e.target.value)}
+                />
+              </label>
+            ) : (
+              <div className="notice warning" role="status">
+                The database’s name holds characters that can’t be shown or typed here: import into
+                it with the {names.name(options.product)} command-line client, by the name the
+                server lists.
+              </div>
+            ))}
         </>
       )}
     </section>

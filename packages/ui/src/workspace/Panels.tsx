@@ -2,7 +2,7 @@ import { useEffect, useRef } from 'react'
 import { oneLine } from '../clean.ts'
 import type { Tab } from '../tabs.ts'
 import { Icon, kindIcon } from '../ui/icons.tsx'
-import type { LogEntry, ShownRow } from './context.ts'
+import { useNames, type LogEntry, type ShownRow } from './context.ts'
 
 /** The tabs across the top: tables and SQL editors, like a browser's. */
 export function TabBar({
@@ -89,6 +89,7 @@ export function RowPanel({ row }: { row: ShownRow | null }) {
 /** The console: every statement run, newest last, with how long it took or how it failed. */
 export function ConsolePanel({ entries }: { entries: readonly LogEntry[] }) {
   const end = useRef<HTMLDivElement>(null)
+  const names = useNames()
   useEffect(() => {
     end.current?.scrollIntoView({ block: 'nearest' })
   }, [entries])
@@ -98,8 +99,8 @@ export function ConsolePanel({ entries }: { entries: readonly LogEntry[] }) {
         <div key={i} className={`console-entry${entry.error ? ' failed' : ''}`}>
           <span className="time">{entry.at.toLocaleTimeString()}</span>
           <span className="sql">
-            {entry.statement}
-            {entry.error && ` — ${entry.error}`}
+            {names.lines(entry.statement)}
+            {entry.error && ` — ${names.lines(entry.error)}`}
           </span>
           <span className="took">
             {entry.durationMs !== undefined ? `${entry.durationMs} ms` : ''}

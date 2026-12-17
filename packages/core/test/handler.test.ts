@@ -625,6 +625,27 @@ describe('createDbAdmin', () => {
       }
     })
 
+    it('writes the host’s default view into the page, and nothing of it where none is set', async () => {
+      const classic = setup({ ui: async () => UI, view: 'classic' }).admin
+      expect(await (await classic.fetch(page('/db'))).text()).toContain(
+        '<meta name="otw-db" content="{&quot;api&quot;:&quot;/db/api&quot;,&quot;view&quot;:&quot;classic&quot;}">',
+      )
+      const plain = setup({ ui: async () => UI }).admin
+      expect(await (await plain.fetch(page('/db'))).text()).toContain(
+        '<meta name="otw-db" content="{&quot;api&quot;:&quot;/db/api&quot;}">',
+      )
+    })
+
+    it.each(['Classic', 'grid', '', 1, null])('refuses the view %j', (view) => {
+      expect(() =>
+        createDbAdmin({
+          connections: [],
+          authorize: () => null,
+          view: view as unknown as 'classic',
+        }),
+      ).toThrow('view is "tabbed" or "classic".')
+    })
+
     it('serves its files to be kept a year, as their names change with them', async () => {
       const { admin } = setup({ ui: async () => UI })
       const file = await admin.fetch(page('/db/assets/app-1.js'))

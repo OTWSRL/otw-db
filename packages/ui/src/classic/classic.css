@@ -1,0 +1,755 @@
+/*
+ * Classic view. Every rule here is scoped under .classic, the view's own frame, so nothing of it
+ * reaches Tabbed view, and the shared parts (the grid, the filter bar, the dialogs) keep their
+ * look but where a rule here says otherwise inside the frame. The colors are the app's tokens;
+ * the few of its own are for text that must read at 4.5:1 on every ground it is drawn on: the
+ * navigation's, a selected row's, a staged one's, the changes bar's, in light and in dark.
+ */
+
+.classic {
+  --classic-dim: #5c5c61;
+  --classic-link: #2457c5;
+  --classic-danger: #b42318;
+  --classic-nav: var(--bg-chrome);
+  --classic-row: 26px;
+  height: 100%;
+  display: grid;
+  grid-template-columns: 264px minmax(0, 1fr);
+  background: var(--bg);
+}
+
+@media (prefers-color-scheme: dark) {
+  .classic {
+    --classic-dim: #b8b8c0;
+    --classic-link: #8cb5ff;
+    --classic-danger: #ff8a80;
+    --classic-nav: var(--bg-sidebar);
+  }
+  /* The shared filled buttons, whose white text reads at 3:1 on their dark grounds. */
+  .classic .button.primary {
+    background: #2a63d4;
+    border-color: #2a63d4;
+  }
+  .classic .button.danger {
+    background: #c42b22;
+    border-color: #c42b22;
+  }
+}
+
+.classic ::selection {
+  background: var(--selection);
+}
+
+.classic.classic-waiting {
+  display: grid;
+  grid-template-columns: 1fr;
+  place-content: center;
+  gap: 8px;
+  color: var(--classic-dim);
+  text-align: center;
+}
+
+/* Navigation */
+
+.classic .classic-nav {
+  display: flex;
+  flex-direction: column;
+  min-height: 0;
+  border-right: 1px solid var(--border);
+  background: var(--classic-nav);
+}
+.classic .classic-brand {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  height: 40px;
+  flex: none;
+  padding: 0 14px;
+  border-bottom: 1px solid var(--border);
+  font-size: 14px;
+  font-weight: 650;
+  letter-spacing: -0.01em;
+}
+.classic .classic-brand svg {
+  color: var(--accent);
+}
+.classic .classic-nav-tools {
+  display: flex;
+  gap: 2px;
+  padding: 6px 8px 0;
+}
+.classic .classic-nav-tools .icon-button {
+  color: var(--classic-dim);
+}
+.classic .classic-filter {
+  margin: 8px 8px 6px;
+}
+.classic .classic-tree-note {
+  padding: 10px 14px;
+  color: var(--classic-dim);
+}
+.classic .classic-tree {
+  flex: 1;
+  min-height: 0;
+  padding: 0 6px 12px;
+  overflow: auto;
+  outline: none;
+  overscroll-behavior: contain;
+}
+.classic .classic-treeitem {
+  position: absolute;
+  top: 0;
+  left: 0;
+  right: 0;
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  height: var(--classic-row);
+  padding: 0 8px 0 4px;
+  border-radius: 5px;
+  color: var(--text);
+  white-space: nowrap;
+  cursor: pointer;
+  user-select: none;
+}
+.classic .classic-treeitem.level-2 {
+  padding-left: 22px;
+}
+.classic .classic-treeitem:hover {
+  background: var(--bg-hover);
+}
+.classic .classic-treeitem[aria-selected='true'] {
+  background: var(--selection);
+}
+.classic .classic-treeitem:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: -2px;
+}
+/* A name cut short shows whole while its row has the focus, over the rows below it. */
+.classic .classic-treeitem:focus-visible .name {
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+.classic .classic-treeitem:focus-visible:has(.name) {
+  z-index: 1;
+  height: auto;
+  min-height: var(--classic-row);
+  padding-top: 4px;
+  padding-bottom: 4px;
+  background: var(--classic-nav);
+  box-shadow: var(--shadow);
+}
+.classic .classic-treeitem[aria-disabled='true'] {
+  color: var(--classic-dim);
+  cursor: default;
+}
+.classic .classic-treeitem.new {
+  color: var(--classic-link);
+}
+.classic .classic-treeitem svg {
+  flex: none;
+  color: var(--classic-dim);
+}
+.classic .classic-treeitem.new svg {
+  color: inherit;
+}
+.classic .classic-treeitem .name {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  /* A name's spaces as they are; its line breaks are spaces by then: one line. */
+  white-space: pre;
+}
+.classic .classic-treeitem .count {
+  margin-left: auto;
+  padding-left: 6px;
+  color: var(--classic-dim);
+  font-size: 11px;
+  font-variant-numeric: tabular-nums;
+}
+.classic .classic-twisty {
+  display: inline-grid;
+  place-items: center;
+  flex: none;
+  width: 16px;
+  height: 16px;
+  border-radius: 4px;
+}
+.classic .classic-twisty svg {
+  transition: transform 150ms cubic-bezier(0.2, 0.8, 0.2, 1);
+}
+.classic .classic-treeitem[aria-expanded='true'] .classic-twisty svg {
+  transform: rotate(90deg);
+}
+.classic .classic-twisty:hover {
+  background: var(--bg-hover);
+}
+
+/* The page: breadcrumb, the level's tabs, what the page holds, the console */
+
+.classic .classic-main {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+  min-height: 0;
+}
+.classic .classic-head {
+  flex: none;
+  border-bottom: 1px solid var(--border);
+  background: var(--bg-chrome);
+}
+.classic .classic-crumbs {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  min-height: 40px;
+  padding: 0 16px;
+  background: color-mix(in srgb, var(--tag, transparent) 9%, transparent);
+}
+.classic .classic-crumbs ol {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 4px 6px;
+  min-width: 0;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+.classic .classic-crumbs li {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+}
+.classic .classic-crumbs li > svg {
+  flex: none;
+  color: var(--classic-dim);
+}
+.classic .classic-crumbs a,
+.classic .classic-crumb-button,
+.classic .classic-crumb-text {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  min-width: 0;
+  max-width: 340px;
+  padding: 3px 6px;
+  border: 0;
+  border-radius: 5px;
+  background: transparent;
+  color: var(--text);
+  font: inherit;
+  text-decoration: none;
+  white-space: pre;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.classic .classic-crumb-name {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: pre;
+}
+.classic .classic-crumbs a:focus-visible,
+.classic .classic-crumbs a:focus-visible .classic-crumb-name {
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+.classic .classic-crumb-button {
+  cursor: pointer;
+}
+.classic .classic-crumbs a:hover,
+.classic .classic-crumb-button:hover {
+  background: color-mix(in srgb, var(--text) 8%, transparent);
+}
+.classic .classic-crumbs a[aria-current='page'] {
+  font-weight: 600;
+}
+.classic .classic-crumb-kind {
+  color: var(--classic-dim);
+  font-weight: 400;
+}
+.classic .classic-crumb-meta {
+  color: var(--classic-dim);
+  font-weight: 400;
+}
+.classic .classic-crumb-button svg {
+  color: var(--classic-dim);
+}
+.classic .classic-lock {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  color: var(--classic-dim);
+  font-size: 11px;
+}
+
+.classic .classic-tabs {
+  flex: none;
+  border-bottom: 1px solid var(--border);
+  background: var(--bg);
+}
+.classic .classic-tabs ul {
+  display: flex;
+  gap: 2px;
+  margin: 0;
+  padding: 0 10px;
+  list-style: none;
+  overflow-x: auto;
+  scrollbar-width: none;
+}
+.classic .classic-tab {
+  display: inline-flex;
+  align-items: center;
+  height: 36px;
+  padding: 0 12px;
+  border: 0;
+  background: transparent;
+  color: var(--classic-dim);
+  font: inherit;
+  text-decoration: none;
+  white-space: nowrap;
+  cursor: pointer;
+  box-shadow: inset 0 -2px 0 transparent;
+}
+.classic .classic-tab:hover {
+  color: var(--text);
+  background: var(--bg-hover);
+}
+.classic .classic-tab[aria-current='page'] {
+  color: var(--text);
+  box-shadow: inset 0 -2px 0 var(--accent);
+}
+
+.classic a:focus-visible,
+.classic .classic-tab:focus-visible,
+.classic .classic-crumb-button:focus-visible,
+.classic .classic-link:focus-visible,
+.classic .classic-console-bar:focus-visible,
+.classic .button:focus-visible,
+.classic input[type='checkbox']:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: -2px;
+}
+
+.classic .classic-staged {
+  flex: none;
+  padding: 6px 16px;
+  border-bottom: 1px solid var(--border);
+  background: var(--changed);
+}
+.classic .classic-staged a {
+  color: var(--text);
+  text-underline-offset: 2px;
+}
+.classic .classic-page {
+  flex: 1;
+  display: flex;
+  flex-direction: column;
+  min-height: 0;
+  outline: none;
+}
+.classic .classic-page > .notice {
+  flex: none;
+}
+.classic .classic-page-body > .notice {
+  margin: 0 0 10px;
+}
+/* The shared notice's red, which reads at 4.2:1 on its own ground in light. */
+.classic .notice:not(.warning, .success) {
+  color: var(--classic-danger);
+}
+.classic .classic-page-body {
+  flex: 1;
+  min-height: 0;
+  padding: 16px 20px 24px;
+  overflow: auto;
+}
+.classic .classic-page-body > .structure {
+  padding: 0;
+  overflow: visible;
+}
+/*
+ * A default, an expression or an ENUM's values, long and of one piece, wraps in its cell, so they
+ * never make the page scroll sideways. A name stays on one line (a very long one scrolls the page's
+ * own body at the narrowest widths, never the window), and so does a type up to 16
+ * characters (decimal(10,2), int(10) unsigned): a column of types is never narrower than that, and
+ * wider where there is room. The cells' sides are a little closer, for that room at 768 wide.
+ */
+.classic .classic-page-body > .structure th,
+.classic .classic-page-body > .structure td {
+  padding-inline: 6px;
+}
+.classic .classic-page-body > .structure td {
+  overflow-wrap: anywhere;
+}
+.classic .classic-page-body > .structure table[aria-label='Columns'] td:nth-child(2),
+.classic .classic-page-body > .structure table:not([aria-label='Columns']) td:first-child {
+  white-space: nowrap;
+  overflow-wrap: normal;
+}
+.classic .classic-page-body > .structure table[aria-label='Columns'] td:nth-child(3) > code {
+  display: inline-block;
+  min-width: 16ch;
+}
+.classic .classic-page-body section + section {
+  margin-top: 24px;
+}
+.classic .classic-page-body h2 {
+  margin: 0 0 8px;
+  font-size: 13px;
+  font-weight: 600;
+}
+.classic .classic-page-body p {
+  margin: 0 0 10px;
+  max-width: 72ch;
+}
+.classic .muted {
+  color: var(--classic-dim);
+}
+
+/* Tables of databases, tables and views */
+
+.classic .classic-table {
+  width: 100%;
+  max-width: 1100px;
+  border-collapse: collapse;
+  font-variant-numeric: tabular-nums;
+}
+.classic .classic-table th,
+.classic .classic-table td {
+  height: 32px;
+  padding: 4px 10px;
+  border-bottom: 1px solid var(--border);
+  text-align: left;
+  vertical-align: middle;
+}
+.classic .classic-table thead th {
+  position: sticky;
+  top: -16px;
+  z-index: 1;
+  background: var(--bg-chrome);
+  color: var(--classic-dim);
+  font-weight: 500;
+}
+.classic .classic-table tbody th {
+  font-weight: 500;
+  white-space: pre;
+}
+.classic .classic-table tbody tr:nth-child(even) {
+  background: var(--bg-row-alt);
+}
+.classic .classic-table tbody tr:hover {
+  background: var(--bg-hover);
+}
+.classic .classic-table .number {
+  text-align: right;
+  white-space: nowrap;
+}
+.classic .classic-table a {
+  color: var(--classic-link);
+  text-decoration: none;
+}
+.classic .classic-table a:hover {
+  text-decoration: underline;
+  text-underline-offset: 2px;
+}
+/*
+ * A row's links, in four columns that line up from row to row (each holds the same word on
+ * every row): Browse, Structure, Empty, Drop; a view's Drop in Drop's own. Two by two where the
+ * window is narrow. The why of what is greyed is a line of its own under them, in the cell.
+ */
+.classic .classic-actions {
+  display: grid;
+  grid-template-columns: repeat(4, max-content);
+  align-items: center;
+  column-gap: 14px;
+}
+.classic .classic-actions .classic-drop {
+  grid-column: 4;
+}
+.classic .classic-actions .classic-slot {
+  visibility: hidden;
+}
+.classic .classic-table td > .classic-why {
+  display: block;
+  margin: 2px 0 0;
+}
+/* A name on one line, cut short where it is long; whole in its title, and while it has the focus. */
+.classic .classic-name {
+  display: inline-block;
+  max-width: min(36ch, 20vw);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: pre;
+  vertical-align: bottom;
+}
+.classic .classic-name:focus-visible {
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+
+/* Links that act: Edit · Copy · Delete, Empty, Drop */
+
+.classic .classic-link {
+  padding: 0;
+  border: 0;
+  background: transparent;
+  color: var(--classic-link);
+  font: inherit;
+  cursor: pointer;
+}
+.classic .classic-link:hover {
+  text-decoration: underline;
+  text-underline-offset: 2px;
+}
+.classic .classic-link.danger {
+  color: var(--classic-danger);
+}
+.classic .classic-link:disabled,
+.classic .classic-link[aria-disabled='true'] {
+  color: var(--classic-dim);
+  text-decoration: none;
+  cursor: default;
+}
+.classic .classic-link[aria-current='true'] {
+  color: var(--text);
+  font-weight: 600;
+  cursor: default;
+}
+.classic .classic-choice {
+  display: inline-flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 2px;
+}
+.classic .classic-why {
+  max-width: 44ch;
+  color: var(--classic-dim);
+  font-size: 11px;
+  line-height: 1.35;
+  /* A reason quotes names, which may be long: it wraps inside one rather than widen its row. */
+  overflow-wrap: anywhere;
+}
+.classic .button[aria-disabled='true'] {
+  opacity: 0.55;
+  cursor: default;
+}
+.classic .button.danger-outline {
+  border-color: var(--classic-danger);
+  color: var(--classic-danger);
+}
+.classic .classic-operations {
+  max-width: 820px;
+  border-top: 1px solid var(--border);
+}
+.classic .classic-operation {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto;
+  align-items: start;
+  gap: 4px 24px;
+  padding: 14px 0;
+  border-bottom: 1px solid var(--border);
+}
+.classic .classic-operation > h2,
+.classic .classic-operation > p {
+  grid-column: 1;
+  margin: 0;
+}
+.classic .classic-operation > :not(h2, p) {
+  grid-column: 2;
+  grid-row: 1 / span 2;
+  justify-self: end;
+  max-width: 320px;
+}
+.classic .classic-operation .classic-why {
+  text-align: right;
+}
+.classic .classic-operation .classic-choice {
+  align-items: flex-end;
+}
+.classic .classic-buttons {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+/* Browse */
+
+.classic .classic-browse {
+  flex: 1;
+  display: flex;
+  flex-direction: column;
+  min-height: 0;
+}
+.classic .classic-browse-head {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  flex: none;
+  padding: 12px 16px 8px;
+}
+.classic .classic-rows {
+  margin: 0;
+  font-weight: 500;
+  font-variant-numeric: tabular-nums;
+}
+.classic .classic-statement {
+  display: block;
+  padding: 6px 10px;
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  background: var(--bg-chrome);
+  font-family: var(--mono);
+  font-size: 11.5px;
+  overflow-wrap: anywhere;
+  white-space: pre-wrap;
+}
+.classic .classic-pager {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  flex: none;
+  padding: 4px 16px 10px;
+}
+.classic .classic-page-body > .classic-pager {
+  padding: 12px 0 0;
+}
+.classic .classic-field {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  color: var(--classic-dim);
+}
+.classic .classic-browse .filters {
+  border-top: 1px solid var(--border);
+}
+.classic .classic-browse .grid {
+  border-top: 1px solid var(--border);
+}
+.classic .grid .row-actions {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 0 8px;
+  color: var(--text);
+  text-align: left;
+}
+.classic .grid .head-cell.number-cell {
+  display: flex;
+  align-items: center;
+  padding: 0 8px;
+}
+.classic .classic-under {
+  gap: 8px;
+}
+.classic .classic-kept {
+  flex: none;
+  margin: 0;
+  padding: 6px 16px;
+  border-top: 1px solid var(--border);
+  background: var(--changed);
+}
+
+/* The shared grid's quieter texts, which read at 4.5:1 here on every row's ground. */
+.classic .grid .head-cell .type,
+.classic .grid .cell .null,
+.classic .grid-row.deleted .cell:not(.number-cell) {
+  color: var(--classic-dim);
+}
+.classic .console-entry .time,
+.classic .console-entry .took {
+  color: var(--classic-dim);
+}
+.classic .console-entry.failed .sql {
+  color: var(--classic-danger);
+}
+
+/* Where a SQL tab's statements run, over its editor. */
+.classic .classic-runs-in {
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+  flex: none;
+  padding: 8px 16px;
+  border-bottom: 1px solid var(--border);
+  border-left: 3px solid var(--accent);
+  background: var(--bg-chrome);
+}
+.classic .classic-runs-in > svg {
+  flex: none;
+  margin-top: 2px;
+  color: var(--classic-dim);
+}
+.classic .classic-runs-in p {
+  margin: 0;
+  max-width: 100ch;
+}
+.classic .classic-runs-in p + p {
+  margin-top: 4px;
+}
+
+/* The console, docked */
+
+.classic .classic-console {
+  flex: none;
+  border-top: 1px solid var(--border);
+  background: var(--bg-chrome);
+}
+.classic .classic-console .console {
+  border-top: 0;
+  border-bottom: 1px solid var(--border);
+  background: var(--bg);
+}
+.classic .classic-console-bar {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  width: 100%;
+  height: 28px;
+  padding: 0 12px;
+  border: 0;
+  background: transparent;
+  color: var(--classic-dim);
+  font: inherit;
+  text-align: left;
+  cursor: pointer;
+}
+.classic .classic-console-bar:hover {
+  color: var(--text);
+}
+.classic .classic-console-bar > span:first-of-type {
+  color: var(--text);
+  font-weight: 500;
+}
+.classic .classic-console-last {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  font-family: var(--mono);
+  font-size: 11px;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.classic .classic-console-last.failed {
+  color: var(--classic-danger);
+}
+
+/* Narrow windows: the navigation narrows first. */
+
+@media (max-width: 1100px) {
+  .classic {
+    grid-template-columns: 220px minmax(0, 1fr);
+  }
+}
+
+@media (max-width: 900px) {
+  .classic .classic-actions {
+    grid-template-columns: repeat(2, max-content);
+  }
+  .classic .classic-actions .classic-drop {
+    grid-column: 2;
+  }
+}

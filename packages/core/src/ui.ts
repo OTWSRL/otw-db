@@ -12,7 +12,15 @@ export interface UiConfig {
   api: string
   /** Where to send a browser the API turned away (401), if the host has a sign-in page. */
   signInUrl?: string
+  /**
+   * The view a person sees until they choose one in the app's toolbar: `tabbed`, the default, or
+   * `classic`. Their own choice, kept in their browser, wins.
+   */
+  view?: UiView
 }
+
+/** The app's two layouts of a workspace: TablePlus's tabs, or a page at a time. */
+export type UiView = 'tabbed' | 'classic'
 
 /**
  * Scripts only from here, as files; styles may be inline (the grid positions rows with them, the

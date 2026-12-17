@@ -35,6 +35,18 @@ export function shown(text: string, most: number): string {
 }
 
 /**
+ * Text of many lines as it may be shown, its line breaks kept: each line as `shown` makes it, the
+ * whole cut at `most` characters. For a statement as it runs, whose values may hold line breaks.
+ */
+export function shownLines(text: string, most: number): string {
+  const cut = text.length > most ? `${text.slice(0, wholeUpTo(text, most))}…` : text
+  return cut
+    .split(/\r\n|\n/)
+    .map((line) => shown(line, line.length))
+    .join('\n')
+}
+
+/**
  * What ends a line, wherever a browser may end one at it: under `white-space: pre`, Chromium and
  * Firefox end it at a line feed, and Safari at the two separators too, even under `nowrap`.
  */

@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState } from 'react'
 import type { Api, ApiError, DatabaseList } from '../api.ts'
 import { Icon } from '../ui/icons.tsx'
+import { useNames } from './context.ts'
 import { matching } from './QuickOpen.tsx'
 
 /**
@@ -23,6 +24,7 @@ export function DatabasePicker({
   onClose(): void
 }) {
   const [list, setList] = useState<DatabaseList | null>(null)
+  const names = useNames()
   const [error, setError] = useState<ApiError | null>(null)
   const [needle, setNeedle] = useState('')
   const [index, setIndex] = useState(0)
@@ -87,7 +89,7 @@ export function DatabasePicker({
                 onClick={() => choose(name)}
               >
                 <Icon name="database" size={14} />
-                {name}
+                {names.name(name)}
                 {name === open && <span className="schema">open</span>}
               </button>
             </li>

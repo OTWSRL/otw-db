@@ -23,7 +23,7 @@ import type * as CreateApi from './create/api.ts'
 import type * as DropApi from './drop/api.ts'
 import type * as ImportApi from './import/api.ts'
 import type * as ScriptApi from './script/api.ts'
-import { renderAsset, renderIndex, type UiAssets } from './ui.ts'
+import { renderAsset, renderIndex, type UiAssets, type UiView } from './ui.ts'
 
 /** What `createDbAdmin` needs: who may use the tool, the databases it may open, its limits. */
 export interface DbAdminOptions {
@@ -57,6 +57,12 @@ export interface DbAdminOptions {
   ui?: (() => Promise<UiAssets>) | false
   /** Where the app sends a browser the API turns away (401): the host's sign-in page. */
   signInUrl?: string
+  /**
+   * The app's view until each person chooses theirs in its toolbar, which their browser keeps:
+   * `tabbed` (the default), tables and SQL editors in tabs as TablePlus has them, or `classic`,
+   * a page at a time, with a tree of the server's databases and each level's pages.
+   */
+  view?: UiView
   /** Backups and restores (PostgreSQL). A restore's upload waits in the database it restores. */
   backups?: {
     /** The biggest backup a restore takes, in bytes. Defaults to 1 GiB. */
@@ -179,6 +185,9 @@ export function createDbAdmin(options: DbAdminOptions): DbAdmin {
     throw new Error('createDbAdmin() needs authorize(request), so it knows who may use it.')
   }
   const basePath = normalizeBase(options.basePath ?? '')
+  if (options.view !== undefined && options.view !== 'tabbed' && options.view !== 'classic') {
+    throw new Error('view is "tabbed" or "classic".')
+  }
   const connections = new Map<string, ConnectionConfig>()
   for (const connection of options.connections) {
     if (!NAME.test(connection.name)) {
@@ -887,6 +896,7 @@ export function createDbAdmin(options: DbAdminOptions): DbAdmin {
   const config = {
     api: `${basePath}/api`,
     ...(options.signInUrl ? { signInUrl: options.signInUrl } : {}),
+    ...(options.view ? { view: options.view } : {}),
   }
   const pages: DbAdminRoute[] = loadUi
     ? [

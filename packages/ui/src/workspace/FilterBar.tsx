@@ -1,6 +1,7 @@
 import { useEffect, useRef } from 'react'
 import type { Filter } from '../api.ts'
 import { Icon } from '../ui/icons.tsx'
+import { useNames } from './context.ts'
 
 /** A filter as the bar edits it: values as typed, before they're checked. */
 export interface DraftFilter {
@@ -71,6 +72,7 @@ interface Props {
 
 /** TablePlus's filter bar: a row per condition (column, operator, value), applied together. */
 export function FilterBar({ columns, drafts, onChange, onApply, onClose, focusKey }: Props) {
+  const names = useNames()
   const first = useRef<HTMLInputElement>(null)
   useEffect(() => {
     first.current?.focus()
@@ -100,7 +102,9 @@ export function FilterBar({ columns, drafts, onChange, onApply, onClose, focusKe
             onChange={(e) => update(index, { column: e.target.value })}
           >
             {columns.map((c) => (
-              <option key={c}>{c}</option>
+              <option key={c} value={c}>
+                {names.name(c)}
+              </option>
             ))}
           </select>
           <select

@@ -1,5 +1,15 @@
 import { useVirtualizer } from '@tanstack/react-virtual'
-import { useEffect, useRef, useState, type KeyboardEvent, type MouseEvent } from 'react'
+import {
+  useEffect,
+  useImperativeHandle,
+  useRef,
+  useState,
+  type KeyboardEvent,
+  type MouseEvent,
+  type ReactNode,
+  type Ref,
+} from 'react'
+import { useNames } from './context.ts'
 
 export interface GridColumn {
   name: string
@@ -14,6 +24,21 @@ export interface Cell {
 export interface Sort {
   column: string
   descending: boolean
+}
+
+/** What a grid's owner may ask of it. */
+export interface GridHandle {
+  /** Selects `cell`, scrolls it into view and starts editing it, where it may be edited. */
+  edit(cell: Cell): void
+}
+
+/** A column of controls before the values, where the row numbers are otherwise. */
+interface RowActions {
+  width: number
+  /** What its header holds. */
+  head?: ReactNode
+  /** What row `row`'s cell holds. */
+  cell(row: number): ReactNode
 }
 
 interface Props {
@@ -40,6 +65,10 @@ interface Props {
   rowState?(row: number): 'inserted' | 'deleted' | null
   /** A cell changed from the database's value, or a new row's that takes its default. */
   cellState?(row: number, col: number): 'changed' | 'default' | null
+  /** Controls for each row (Classic's tick and Edit · Copy · Delete), in place of its number. */
+  rowActions?: RowActions
+  /** Where the grid's handle goes. */
+  handle?: Ref<GridHandle>
 }
 
 const ROW = 24
@@ -68,8 +97,13 @@ export function DataGrid({
   lockedColumns,
   rowState,
   cellState,
+  rowActions,
+  handle,
 }: Props) {
   const scroller = useRef<HTMLDivElement>(null)
+  const names = useNames()
+  /** The first column's width: the row numbers', or the controls' that stand there instead. */
+  const lead = rowActions?.width ?? NUMBER
   const [editing, setEditingState] = useState<{ cell: Cell; draft: string } | null>(null)
   // What's being edited now, for the blur that follows Enter: the edit is kept once, not twice.
   const editingNow = useRef<{ cell: Cell; draft: string } | null>(null)
@@ -104,7 +138,7 @@ export function DataGrid({
     columnVirtualizer.measure()
   }, [widths, columnVirtualizer])
 
-  const width = NUMBER + columnVirtualizer.getTotalSize()
+  const width = lead + columnVirtualizer.getTotalSize()
   const visibleColumns = columnVirtualizer.getVirtualItems()
 
   function move(cell: Cell) {
@@ -124,6 +158,13 @@ export function DataGrid({
     if (!editable(cell)) return
     setEditing({ cell, draft: draft ?? rows[cell.row]?.[cell.col] ?? '' })
   }
+
+  useImperativeHandle(handle, () => ({
+    edit(cell) {
+      move(cell)
+      startEditing(cell)
+    },
+  }))
 
   /** Keeps the edit (or NULL), then moves on as the key says. */
   function finishEditing(value: string | null | undefined, then?: Cell) {
@@ -158,6 +199,9 @@ export function DataGrid({
 
   function keys(event: KeyboardEvent) {
     if (!rows.length || !columns.length) return
+    // A row's own controls take their keys (Enter, Space and letters edit no cell), and the
+    // workspace's shortcuts go on to it: ⌘R from a tick reads the rows again.
+    if (rowActions && (event.target as Element).closest('.row-actions')) return
     const at = selected ?? { row: 0, col: 0 }
     const mod = event.metaKey || event.ctrlKey
     if (onEdit && selected) {
@@ -238,7 +282,14 @@ export function DataGrid({
     >
       <div className="grid-inner" style={{ width, height: HEAD + rowVirtualizer.getTotalSize() }}>
         <div className="grid-head" role="row" aria-rowindex={1} style={{ width }}>
-          <div className="head-cell number-cell" style={{ width: NUMBER }} />
+          <div
+            className="head-cell number-cell"
+            // The controls' column has a header of its own; the row numbers' none, as ever.
+            role={rowActions ? 'columnheader' : undefined}
+            style={{ width: lead }}
+          >
+            {rowActions?.head}
+          </div>
           {visibleColumns.map((item) => {
             const column = columns[item.index]!
             const sorted = sort?.column === column.name ? sort : null
@@ -249,13 +300,13 @@ export function DataGrid({
                 role="columnheader"
                 aria-colindex={item.index + 1}
                 aria-sort={sorted ? (sorted.descending ? 'descending' : 'ascending') : 'none'}
-                title={`${column.name} (${column.type})`}
-                style={{ left: NUMBER + item.start, width: item.size }}
+                title={names.name(`${column.name} (${column.type})`)}
+                style={{ left: lead + item.start, width: item.size }}
                 onClick={onSort ? () => onSort(column.name) : undefined}
               >
-                <span>{column.name}</span>
+                <span>{names.name(column.name)}</span>
                 {sorted && <span aria-hidden>{sorted.descending ? '↓' : '↑'}</span>}
-                <span className="type">{column.type}</span>
+                <span className="type">{names.name(column.type)}</span>
                 <span className="resize" onMouseDown={(e) => resize(item.index, e)} />
               </div>
             )
@@ -274,16 +325,26 @@ export function DataGrid({
               aria-selected={isSelected}
               style={{ top: HEAD + rowItem.start, width }}
             >
-              <div className="cell number-cell" style={{ width: NUMBER }}>
-                {firstRow + rowItem.index}
-              </div>
+              {rowActions ? (
+                <div
+                  className="cell number-cell row-actions"
+                  role="gridcell"
+                  style={{ width: lead }}
+                >
+                  {rowActions.cell(rowItem.index)}
+                </div>
+              ) : (
+                <div className="cell number-cell" style={{ width: NUMBER }}>
+                  {firstRow + rowItem.index}
+                </div>
+              )}
               {visibleColumns.map((item) =>
                 editing?.cell.row === rowItem.index && editing.cell.col === item.index ? (
                   <input
                     key={item.key}
                     className="cell-editor"
-                    aria-label={`Edit ${columns[item.index]!.name}`}
-                    style={{ left: NUMBER + item.start, width: item.size }}
+                    aria-label={`Edit ${names.name(columns[item.index]!.name)}`}
+                    style={{ left: lead + item.start, width: item.size }}
                     defaultValue={editing.draft}
                     autoFocus
                     onFocus={(e) =>
@@ -300,7 +361,7 @@ export function DataGrid({
                     key={item.key}
                     value={row[item.index] ?? null}
                     state={cellState?.(rowItem.index, item.index) ?? null}
-                    left={NUMBER + item.start}
+                    left={lead + item.start}
                     width={item.size}
                     column={item.index}
                     selected={isSelected && selected?.col === item.index}

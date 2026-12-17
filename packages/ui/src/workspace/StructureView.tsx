@@ -1,12 +1,14 @@
 import type { TableDetail } from '../api.ts'
 import { Icon } from '../ui/icons.tsx'
+import { useNames } from './context.ts'
 
 /** TablePlus's Structure tab: the columns, then the indexes, foreign keys and checks. */
 export function StructureView({ table }: { table: TableDetail }) {
   const primary = new Set(table.primaryKey)
+  const names = useNames()
   return (
     <div className="structure" aria-label="Structure">
-      {table.comment && <p>{table.comment}</p>}
+      {table.comment && <p>{names.lines(table.comment)}</p>}
       <table aria-label="Columns">
         <thead>
           <tr>
@@ -25,15 +27,15 @@ export function StructureView({ table }: { table: TableDetail }) {
               <td>{i + 1}</td>
               <td>
                 {primary.has(column.name) && <Icon name="key" size={12} label="Primary key" />}{' '}
-                {column.name}
+                {names.name(column.name)}
               </td>
               <td>
-                <code>{column.type}</code>
+                <code>{names.name(column.type)}</code>
               </td>
               <td>{column.nullable ? 'YES' : 'NO'}</td>
-              <td>{column.default !== null && <code>{column.default}</code>}</td>
+              <td>{column.default !== null && <code>{names.lines(column.default)}</code>}</td>
               <td>{column.generated}</td>
-              <td>{column.comment}</td>
+              <td>{column.comment !== null && names.lines(column.comment)}</td>
             </tr>
           ))}
         </tbody>
@@ -46,6 +48,7 @@ export function StructureView({ table }: { table: TableDetail }) {
 }
 
 function Definitions({ title, items }: { title: string; items: TableDetail['indexes'] }) {
+  const names = useNames()
   if (!items.length) return null
   return (
     <>
@@ -54,9 +57,9 @@ function Definitions({ title, items }: { title: string; items: TableDetail['inde
         <tbody>
           {items.map((item) => (
             <tr key={item.name}>
-              <td style={{ width: '30%' }}>{item.name}</td>
+              <td style={{ width: '30%' }}>{names.name(item.name)}</td>
               <td>
-                <code>{item.definition}</code>
+                <code>{names.lines(item.definition)}</code>
               </td>
             </tr>
           ))}

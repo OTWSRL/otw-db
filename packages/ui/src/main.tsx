@@ -4,6 +4,8 @@ import type { UiConfig } from '@otwdesign/db-core'
 import { readConfig } from './api.ts'
 import { App } from './App.tsx'
 import './styles.css'
+// Classic view's rules, in the one stylesheet: its script is fetched on demand, its look is not.
+import './classic/classic.css'
 
 /** What a host's page gives the app: `<otw-db-app config='{"api":…,"style":…}'>`. */
 export interface EmbedConfig extends UiConfig {

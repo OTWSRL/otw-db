@@ -9,6 +9,7 @@ import type {
 } from '../api.ts'
 import { readBackupFile, type BackupFile } from '../backup-file.ts'
 import { download } from '../ui/ExportMenu.tsx'
+import { useNames } from './context.ts'
 
 type Tab = 'backup' | 'restore'
 type Phase =
@@ -36,6 +37,7 @@ export function BackupDialog({
 }) {
   const [tab, setTab] = useState<Tab>('backup')
   const [options, setOptions] = useState<BackupOptions | null>(null)
+  const names = useNames()
   const [error, setError] = useState<ApiError | null>(null)
   const [busy, setBusy] = useState(false)
   const restoring = useRef(false)
@@ -84,7 +86,7 @@ export function BackupDialog({
         {error && (
           <div className="dialog-body">
             <div className="notice" role="alert">
-              {error.message}
+              {names.lines(error.message)}
             </div>
           </div>
         )}
@@ -140,12 +142,14 @@ function BackupPanel({
   setBusy(busy: boolean): void
   onClose(): void
 }) {
+  const names = useNames()
   const [chosen, setChosen] = useState(
     () => new Set(options.schemas.filter((s) => s.selected).map((s) => s.name)),
   )
   const [format, setFormat] = useState<'sql' | 'pg_dump'>('sql')
   const [error, setError] = useState<string | null>(null)
   const missing = options.notIncluded.filter((x) => x.schema === null || chosen.has(x.schema))
+  const leftOut = names.name(missing.map((x) => x.what).join('; '))
 
   const toggle = (name: string) =>
     setChosen((now) => {
@@ -174,7 +178,7 @@ function BackupPanel({
     <div role="tabpanel" id="backup-panel-backup" aria-labelledby="backup-tab-backup">
       <div className="dialog-body">
         <p className="muted">
-          {options.database} on {options.server}
+          {names.name(options.database)} on {names.name(options.server)}
         </p>
         <fieldset className="choices">
           <legend>Schemas</legend>
@@ -186,10 +190,10 @@ function BackupPanel({
                 disabled={busy}
                 onChange={() => toggle(s.name)}
               />
-              <span>{s.name}</span>
+              <span>{names.name(s.name)}</span>
               <span className="muted">
                 {s.tables === 1 ? '1 table' : `${s.tables.toLocaleString()} tables`}
-                {s.mine ? '' : ` · owner ${s.owner}`}
+                {s.mine ? '' : ` · owner ${names.name(s.owner)}`}
               </span>
             </label>
           ))}
@@ -227,13 +231,11 @@ function BackupPanel({
           </div>
         )}
         {format === 'sql' && missing.length > 0 && (
-          <div className="notice warning">
-            Not in the backup: {missing.map((x) => x.what).join('; ')}. Use pg_dump for those.
-          </div>
+          <div className="notice warning">Not in the backup: {leftOut}. Use pg_dump for those.</div>
         )}
         {error && (
           <div className="notice" role="alert">
-            {error}
+            {names.lines(error)}
           </div>
         )}
       </div>
@@ -271,6 +273,7 @@ function RestorePanel({
   onRestored(): void
   onClose(): void
 }) {
+  const names = useNames()
   const [file, setFile] = useState<File | null>(null)
   const [what, setWhat] = useState<BackupFile | null>(null)
   const [plan, setPlan] = useState<RestorePlan | null>(null)
@@ -309,6 +312,8 @@ function RestorePanel({
 
   const kind = what?.kind === 'pg_dump' ? 'pg_dump' : 'sql'
   const blocked = (plan?.blocked.length ?? 0) > 0
+  /** The database's name as the view shows names from the server. */
+  const shownDatabase = names.name(options.database)
   const ready =
     options.restore.allowed &&
     file !== null &&
@@ -375,9 +380,9 @@ function RestorePanel({
             )}
             {what?.kind === 'sql' && (
               <p className="muted">
-                Backup of {what.header.database} ({what.header.server}), made{' '}
-                {new Date(what.header.createdAt).toLocaleString()}: {what.header.schemas.join(', ')}
-                .
+                Backup of {names.name(what.header.database)} ({names.name(what.header.server)}),
+                made {new Date(what.header.createdAt).toLocaleString()}:{' '}
+                {names.name(what.header.schemas.join(', '))}.
               </p>
             )}
             {what?.kind === 'pg_dump' && (
@@ -407,22 +412,31 @@ function RestorePanel({
                 This is the site’s embedded database: the site waits while it’s restored.
               </div>
             )}
-            {what && what.kind !== 'unknown' && (!blocked || what.kind === 'pg_dump') && (
-              <label className="confirm">
-                <span>
-                  Type <strong>{options.database}</strong> to replace what it holds
-                </span>
-                <input
-                  className="input"
-                  aria-label="Database name, to confirm"
-                  value={typed}
-                  disabled={busy || phase.step === 'done'}
-                  autoComplete="off"
-                  spellCheck={false}
-                  onChange={(e) => setTyped(e.target.value)}
-                />
-              </label>
-            )}
+            {what &&
+              what.kind !== 'unknown' &&
+              (!blocked || what.kind === 'pg_dump') &&
+              // Where the view shows a name other than it is (Classic's, cleaned), it can't be typed.
+              (shownDatabase === options.database ? (
+                <label className="confirm">
+                  <span>
+                    Type <strong>{shownDatabase}</strong> to replace what it holds
+                  </span>
+                  <input
+                    className="input"
+                    aria-label="Database name, to confirm"
+                    value={typed}
+                    disabled={busy || phase.step === 'done'}
+                    autoComplete="off"
+                    spellCheck={false}
+                    onChange={(e) => setTyped(e.target.value)}
+                  />
+                </label>
+              ) : (
+                <div className="notice warning" role="status">
+                  The database’s name holds characters that can’t be shown or typed here: restore
+                  into it with psql or pg_restore, by the name the server lists.
+                </div>
+              ))}
             <Progress phase={phase} total={file?.size ?? 0} />
           </>
         )}
@@ -456,14 +470,15 @@ function RestorePanel({
 
 /** What the restore replaces, what stops it, and what it can't bring back. */
 function Replaces({ plan, database }: { plan: RestorePlan; database: string }) {
+  const names = useNames()
   return (
     <>
       <div className="replaces">
-        <p>Replaces in {database}:</p>
+        <p>Replaces in {names.name(database)}:</p>
         <ul>
           {plan.schemas.map((s) => (
             <li key={s.schema}>
-              <strong>{s.schema}</strong>{' '}
+              <strong>{names.name(s.schema)}</strong>{' '}
               {s.exists ? (
                 <span className="muted">
                   {count(s.tables, 'table')}, {count(s.views, 'view')},{' '}
@@ -483,7 +498,7 @@ function Replaces({ plan, database }: { plan: RestorePlan; database: string }) {
           Restoring would also drop what the backup can’t bring back:
           <ul>
             {plan.blocked.map((b) => (
-              <li key={b}>{b}</li>
+              <li key={b}>{names.name(b)}</li>
             ))}
           </ul>
           Back up those schemas too, or remove what’s listed here.
@@ -491,14 +506,14 @@ function Replaces({ plan, database }: { plan: RestorePlan; database: string }) {
       )}
       {plan.missingRoles.length > 0 && (
         <div className="notice warning">
-          These roles aren’t on this server: {plan.missingRoles.join(', ')}. Their grants will be
-          skipped, and a policy made for the other roles it names (or skipped, when it names no
-          other).
+          These roles aren’t on this server: {names.name(plan.missingRoles.join(', '))}. Their
+          grants will be skipped, and a policy made for the other roles it names (or skipped, when
+          it names no other).
         </div>
       )}
       {plan.warnings.map((w) => (
         <div key={w} className="notice warning">
-          {w}
+          {names.lines(w)}
         </div>
       ))}
     </>
@@ -506,6 +521,7 @@ function Replaces({ plan, database }: { plan: RestorePlan; database: string }) {
 }
 
 function Progress({ phase, total }: { phase: Phase; total: number }) {
+  const names = useNames()
   switch (phase.step) {
     case 'idle':
       return null
@@ -538,7 +554,7 @@ function Progress({ phase, total }: { phase: Phase; total: number }) {
     case 'failed':
       return (
         <div className="notice" role="alert">
-          {phase.message}
+          {names.lines(phase.message)}
         </div>
       )
   }

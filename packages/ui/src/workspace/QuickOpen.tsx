@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState } from 'react'
 import type { TableSummary } from '../api.ts'
 import { Icon, kindIcon } from '../ui/icons.tsx'
+import { useNames } from './context.ts'
 
 /** Every letter of `needle`, in order, somewhere in `name`: "usr" finds "users". */
 export function fuzzy(name: string, needle: string): boolean {
@@ -38,6 +39,7 @@ export function QuickOpen({
 }) {
   const [needle, setNeedle] = useState('')
   const [index, setIndex] = useState(0)
+  const names = useNames()
   const input = useRef<HTMLInputElement>(null)
   useEffect(() => {
     input.current?.focus()
@@ -80,8 +82,8 @@ export function QuickOpen({
                 onClick={() => onOpen(t)}
               >
                 <Icon name={kindIcon(t.kind)} size={14} />
-                {t.name}
-                <span className="schema">{t.schema}</span>
+                {names.name(t.name)}
+                <span className="schema">{names.name(t.schema)}</span>
               </button>
             </li>
           ))}

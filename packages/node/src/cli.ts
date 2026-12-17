@@ -3,7 +3,12 @@ import { existsSync } from 'node:fs'
 import { createServer, type Server } from 'node:http'
 import type { AddressInfo } from 'node:net'
 import { parseArgs } from 'node:util'
-import { connectionsFromEnv, createDbAdmin, type ConnectionConfig } from '@otwdesign/db-core'
+import {
+  connectionsFromEnv,
+  createDbAdmin,
+  type ConnectionConfig,
+  type DbAdminOptions,
+} from '@otwdesign/db-core'
 import { toNodeHandler } from './index.ts'
 
 const COOKIE = 'otw_db_token'
@@ -16,6 +21,8 @@ export interface ServerOptions {
   host?: string
   /** Generated when not given. */
   token?: string
+  /** The app's view until each person chooses theirs: `tabbed`, the default, or `classic`. */
+  view?: DbAdminOptions['view']
 }
 
 export interface RunningServer {
@@ -34,6 +41,7 @@ export async function startServer(options: ServerOptions): Promise<RunningServer
   const admin = createDbAdmin({
     connections: options.connections,
     authorize: (request) => (holdsToken(request, token) ? { id: 'local' } : null),
+    ...(options.view ? { view: options.view } : {}),
   })
   const handle = toNodeHandler(admin)
   const server = createServer((req, res) => {
@@ -95,7 +103,10 @@ function same(given: string, token: string): boolean {
 
 const HELP = `otw-db: a database manager in your browser
 
-Usage: otw-db [--port 4010] [--host 127.0.0.1] [--env-file .env]
+Usage: otw-db [--port 4010] [--host 127.0.0.1] [--env-file .env] [--view classic]
+
+  --view   tabbed (default): tables and SQL editors in tabs; classic: a page at a time, with a
+           tree of databases. Each person's own choice in the toolbar wins.
 
 Connections come from the environment (and .env, when there is one):
   DB_ADMIN_<NAME>_URL        postgres://user:password@host:5432/db
@@ -105,20 +116,25 @@ Connections come from the environment (and .env, when there is one):
   DB_ADMIN_<NAME>_DATABASES  all (default), the server's other databases too, or one, the URL's
 `
 
-/** The `otw-db` command. */
-export async function main(argv = process.argv.slice(2)): Promise<void> {
+/** The `otw-db` command; the server it started, for a caller that stops it itself. */
+export async function main(argv = process.argv.slice(2)): Promise<RunningServer | undefined> {
   const { values } = parseArgs({
     args: argv,
     options: {
       port: { type: 'string', default: '4010' },
       host: { type: 'string', default: '127.0.0.1' },
       'env-file': { type: 'string' },
+      view: { type: 'string' },
       help: { type: 'boolean', short: 'h' },
     },
   })
   if (values.help) {
     process.stdout.write(HELP)
     return
+  }
+  const view = values.view
+  if (view !== undefined && view !== 'tabbed' && view !== 'classic') {
+    throw new Error('--view is tabbed or classic.')
   }
   const envFile = values['env-file'] ?? (existsSync('.env') ? '.env' : undefined)
   if (envFile) process.loadEnvFile(envFile)
@@ -132,9 +148,15 @@ export async function main(argv = process.argv.slice(2)): Promise<void> {
   if (!Number.isInteger(port) || port < 0 || port > 65_535) {
     throw new Error(`--port is a port number, not "${values.port}".`)
   }
-  const server = await startServer({ connections, port, host: values.host })
+  const server = await startServer({
+    connections,
+    port,
+    host: values.host,
+    ...(view ? { view } : {}),
+  })
   process.stdout.write(`OTW DB is running. Open ${server.url}\n`)
   const stop = () => void server.close().then(() => process.exit(0))
   process.once('SIGINT', stop)
   process.once('SIGTERM', stop)
+  return server
 }

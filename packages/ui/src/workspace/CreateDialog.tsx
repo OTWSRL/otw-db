@@ -29,6 +29,7 @@ import {
   type UserFields,
 } from '../create/user.ts'
 import { UserForm } from '../create/UserForm.tsx'
+import { useNames } from './context.ts'
 import { useHistoryHeld, useLeavingWarning } from './DialogOnDemand.tsx'
 
 export interface CreateDialogProps {
@@ -37,12 +38,23 @@ export interface CreateDialogProps {
   /** The sidebar's database, where a new table goes where the login may make one there. */
   schema: string | null
   /**
+   * Opens on the Table form where the login may make a table in `schema` (Classic's New under a
+   * database); else on the first form the grants allow, as everywhere.
+   */
+  start?: 'table'
+  /**
    * After a run that made a database or a table, or may have: the database's name as the server
    * lists it, else as it was asked for. The sidebar is read again, and shows it if it is there.
    */
   onCreated(database: string): void
   /** After a table was made, and read back as the server lists it: it opens on its Structure. */
   onTable(database: string, table: string): void
+  /**
+   * The server's tables couldn't be read again after the table was made, so the view can't show
+   * it yet: Done says so instead of where it is open. Classic view says; without it, Done reads
+   * as it always has.
+   */
+  tablesUnread?: boolean
   /**
    * Opens a SQL editor with `sql`: a user's statements that didn't run, behind the dialog; or a
    * table's, to add there what the form can't write.
@@ -90,8 +102,10 @@ export function CreateDialog({
   api,
   connection,
   schema,
+  start,
   onCreated,
   onTable,
+  tablesUnread,
   onEditor,
   onClose,
 }: CreateDialogProps) {
@@ -142,12 +156,14 @@ export function CreateDialog({
       (answer) => {
         if (!current) return
         setOptions(answer)
-        // The form the grants allow, a database's first, then a user's, then a table's.
-        const first = KINDS.find(({ kind: each }) => answer.may[each])?.kind
+        // The form the grants allow, a database's first, then a user's, then a table's; the
+        // Table form first where it was asked for and a table may be made in that database.
+        const lists = answer.lists
+        const table = start === 'table' && answer.may.table && lists && tableDatabase(lists, schema)
+        const first = table ? 'table' : KINDS.find(({ kind: each }) => answer.may[each])?.kind
         if (first) setKind(first)
         const own = answer.lists?.collations[0]?.name
         if (own) setFields((now) => ({ ...now, collation: now.collation || own }))
-        const lists = answer.lists
         if (lists) {
           setTable((now) => ({ ...now, database: now.database || tableDatabase(lists, schema) }))
         }
@@ -344,6 +360,7 @@ export function CreateDialog({
               mayUser={may?.user === true}
               mayTable={may?.table === true}
               mariadb={lists?.product === 'MariaDB'}
+              tablesUnread={tablesUnread === true}
               onUser={(database) => void formFor('user', database)}
               onTable={(database) => void formFor('table', database)}
               onEditor={onEditor}
@@ -502,9 +519,9 @@ function madeAt(make: CreateMake): number {
 }
 
 /**
- * Done: each statement's outcome; what the sidebar shows, and the table opened; a new login's
- * password, once; the statements a user's run left, for the SQL editor; and after a database, a
- * user or a table for it.
+ * Done: each statement's outcome; what the sidebar shows, and the table opened (or that it can't
+ * be shown yet, where the view says so); a new login's password, once; the statements a user's run
+ * left, for the SQL editor; and after a database, a user or a table for it.
  *
  * On MariaDB the editor's GRANTs run without the NO_AUTO_CREATE_USER the run added to its own
  * session, since each of the editor's statements has a connection of its own: that is said.
@@ -514,6 +531,7 @@ function Finished({
   mayUser,
   mayTable,
   mariadb,
+  tablesUnread,
   onUser,
   onTable,
   onEditor,
@@ -522,11 +540,13 @@ function Finished({
   mayUser: boolean
   mayTable: boolean
   mariadb: boolean
+  tablesUnread: boolean
   onUser(database: string): void
   onTable(database: string): void
   onEditor(sql: string): void
 }) {
   const id = useId()
+  const names = useNames()
   const [opened, setOpened] = useState(false)
   const { make, done, lost, secret } = step
   const made = make.kind === 'table' ? 0 : madeAt(make)
@@ -546,14 +566,20 @@ function Finished({
           The answer was lost: the {what} may have been made.
           {sidebar ? ' The sidebar was read again.' : ''}
         </p>
+      ) : sidebar === 'shows' && done.table !== undefined && tablesUnread ? (
+        <p role="status">
+          <strong>{names.name(done.table)}</strong> was made in{' '}
+          <strong>{names.name(done.database!)}</strong>, and can’t be shown yet: the server’s tables
+          couldn’t be read again.
+        </p>
       ) : sidebar === 'shows' && done.table !== undefined ? (
         <p role="status">
-          The sidebar shows <strong>{done.database}</strong>, and <strong>{done.table}</strong> is
-          open on its Structure.
+          The sidebar shows <strong>{names.name(done.database!)}</strong>, and{' '}
+          <strong>{names.name(done.table)}</strong> is open on its Structure.
         </p>
       ) : sidebar === 'shows' ? (
         <p role="status">
-          The sidebar shows <strong>{done.database}</strong>, empty.
+          The sidebar shows <strong>{names.name(done.database!)}</strong>, empty.
         </p>
       ) : (
         sidebar === 'read' && <p role="status">The sidebar was read again.</p>

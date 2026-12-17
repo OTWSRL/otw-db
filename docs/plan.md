@@ -135,6 +135,26 @@ icons and artwork are our own; none of TablePlus's branding or assets.
   - ⌘[ / ⌘]: switch tab.
 - **Themes:** light and dark, following the system.
 
+## Classic view (Tahir, 2026-12-15)
+
+A second layout of the same app, beside the TablePlus one: a page at a time, with a tree of
+databases, a breadcrumb and each level's tabs. No new database features.
+
+- The host sets the default view (`view`); each person switches in the toolbar of either view,
+  and their browser keeps the choice, which wins.
+- Import SQL, New, Drop and Empty, Back up and restore and the database picker are the existing
+  dialogs, opened from Classic's tabs and links; not rebuilt as pages.
+- Edits stay staged, with the SQL review before commit; never a save at once.
+- Tabs for features that don't exist (an insert form, search, privileges, triggers, routines…)
+  are left out, not greyed.
+- It is "Classic view", and the current one "Tabbed view". It names no other product, and copies
+  nothing of one (CSS, icons, images, logo, text): its look is OTW DB's own.
+- A database's or table's SQL tab runs its statements where the session is, as every SQL editor
+  here does; it says so over the editor, and that names go in full, rather than running them in
+  the page's database (Tahir, 2026-12-15: say where it runs, change nothing of where).
+- The browser's Back and Forward ask what Classic's links ask, where they would lose staged edits
+  or stop a run; Tabbed view's Back is as it was.
+
 ## Values
 
 Postgres values come back as the server's text (no JavaScript conversion: timestamps keep their

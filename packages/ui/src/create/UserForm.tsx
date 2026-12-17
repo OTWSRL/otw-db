@@ -1,5 +1,6 @@
 import { useId } from 'react'
 import type { CreateLists, CreatePrivilege } from '@otwdesign/db-core'
+import { useNames } from '../workspace/context.ts'
 import { passwordProblem } from './password.ts'
 import {
   creatableNote,
@@ -258,6 +259,7 @@ function Row({
   onRemove: (() => void) | null
 }) {
   const id = useId()
+  const names = useNames()
   const database = lists.databases.find((d) => d.name === row.database)
   const grantable = new Set(database?.grantable ?? [])
   const problem = rowProblem(row, lists)
@@ -276,7 +278,7 @@ function Row({
           .filter((d) => d.name === row.database || !taken.includes(d.name))
           .map((d) => (
             <option key={d.name} value={d.name}>
-              {d.name}
+              {names.name(d.name)}
             </option>
           ))}
       </select>

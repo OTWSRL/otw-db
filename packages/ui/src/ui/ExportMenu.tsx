@@ -1,7 +1,12 @@
 import { useEffect, useRef, useState } from 'react'
 import type { ExportFormat } from '../api.ts'
 
-const LABELS: Record<ExportFormat, string> = { csv: 'CSV', json: 'JSON', sql: 'SQL INSERTs' }
+/** Each format's name, as the menu lists it. */
+export const EXPORT_LABELS: Readonly<Record<ExportFormat, string>> = {
+  csv: 'CSV',
+  json: 'JSON',
+  sql: 'SQL INSERTs',
+}
 
 /**
  * An "Export" button with a menu of formats; Escape or a click elsewhere closes it. Escape closes
@@ -61,7 +66,7 @@ export function ExportMenu({
                 onExport(format)
               }}
             >
-              {LABELS[format]}
+              {EXPORT_LABELS[format]}
             </button>
           ))}
         </div>

@@ -17,6 +17,9 @@ A database manager in your app: browse, query and edit PostgreSQL, MySQL, MariaD
 
 It works the way TablePlus does, with its own look: a connection list in environment colors, then
 a window with the schema's tables in a sidebar, tabs for tables and SQL editors, and a console.
+Or, in [Classic view](#classic-view), a page at a time, with a tree of the server's databases, a
+breadcrumb and each level's tabs: the toolbar's Classic view switches, and the browser remembers
+the choice.
 
 - **Tables:** pages of rows in a fast grid (sort by a header, resize, arrow keys, ⌘C), a filter bar
   with TablePlus's operators, exact counts on demand, the Structure view, and the selected row whole
@@ -60,6 +63,91 @@ a window with the schema's tables in a sidebar, tabs for tables and SQL editors,
   Mac.
 - Light and dark, following the system. Tabs and history are kept per connection and database in
   the browser, and the address names both, so a reload comes back to them.
+
+## Classic view
+
+The same tool a page at a time, in its own look: a tree of the databases and their tables on the
+left, a breadcrumb on top (Server » Database » Table, each part a link to its page; on PostgreSQL
+Server » the database, which opens the database picker » Schema » Table), the page's tabs under
+it, and the console docked at the bottom, a bar until it's opened. Nothing in it is a feature of
+its own: the same engine, API, grid, editor and dialogs, laid out another way. A tab is there only
+where its feature is, for that connection and that viewer: none stands greyed.
+
+- **The server's page:** Databases, each a link to its own (on PostgreSQL the server's databases,
+  which open as the picker opens them, and the open one's schemas), SQL, and on MySQL and MariaDB
+  Import and New, for a viewer who may write.
+- **A database's page:** Structure (its tables and views: rows as the server estimates them,
+  size, Browse, Structure, and Empty and Drop where the sidebar's ⋯ would offer them, greyed with
+  the server's why on a line under them), SQL, Import (MySQL and MariaDB, a viewer who may
+  write), Back up and restore (PostgreSQL) and Operations (New, Drop database…). A database of
+  thousands of tables lists 250 at a time. A database, schema or table the server doesn't list (a
+  table dropped, an address typed) has a page that says so, with a way up and Refresh, and nothing
+  else: no tab, no rows asked for.
+- **A table's page:** Browse, Structure, SQL (a select of the table to start with, its names in
+  full), Export (CSV, JSON or SQL INSERTs, with Browse's filters and order) and Operations (Empty
+  table…, Drop table… or Drop view…). Browse says which rows show and of how many, the page's
+  statement as the console words it, the pages (25, 50, 100, 250 or 500 rows; the browser
+  remembers which), Count and the filter bar. Each row has a tick and Edit · Copy · Delete, and
+  under the rows With selected: Delete. All of them only stage, as every edit does here: Edit
+  opens the row's first cell that may be edited, Copy stages a new row with the row's values but
+  those the database fills (an identity, an auto-increment, a serial, a generated column, and
+  each column of the primary key that has a default of any kind, such as a uuid's), Delete stages
+  its deletion. A key with no default is copied as it is, and the page says at once to change it
+  before Commit; so it says of a key's column left to a default every copy takes alike (a
+  constant). A tick names its row by who it is (its key, or a new row's own), so it stays on
+  that row as new rows come and go; ticking the head ticks every row on the page, and other rows
+  read (another page, order or filter) clear them. The bar's Commit shows their SQL first, and
+  commits them in one transaction. A table without a primary key, or a read-only connection,
+  offers none of them.
+- **The SQL tab**, at every level, says over its editor, before anything is typed, where its
+  statements run: in the connection's session, never in the database or schema the page is for.
+  On MySQL and MariaDB that is the connection's own database (what `SELECT DATABASE()` answers,
+  or none), on PostgreSQL the open database, whose `search_path` it doesn't read, and on SQLite its
+  file. On another database's page, or a PostgreSQL schema's, it says to write names in full,
+  with an example from the page (`` `depot`.`stock` ``, `"shop"."products"`); completion offers
+  there no name without its database, and nowhere one that doesn't show as it is. A run on a
+  production connection asks with the same words.
+  No select is written for a table whose name holds characters that don't show as they are.
+- **The dialogs:** Import SQL, New, Drop and Empty, Back up and restore and the database picker open
+  from the tabs and links as they open from the toolbar and the sidebar, and close where they were
+  opened. The tree has a New under a database where the login may make a table there, which opens on
+  its Table form, in that database, as Operations' New does. New's Open in a SQL editor adds its
+  statements to the page's SQL tab, after what was written there: nothing is lost, and no run stops.
+  After a drop the page moves up to what is left: from a table to its database's Structure, from a
+  database to the server's page, and Tabbed view's tabs of it close too. After an import or a New,
+  the tree shows the database where it went, and the page goes there, asking first where that would
+  stop a run.
+- **The tree** opens a database or schema from the catalog already read, filters by name, and
+  draws only the rows in view, so thousands of tables in one database cost what's on screen. The
+  arrows move through it (Right opens, Left closes or goes up), Home and End go to its ends, and
+  Enter opens the row's page.
+- **The address** names the page: `#shop?schema=shop&table=customers&tab=structure`, after the
+  connection and database as before (`#main`, `#main/archive`), so a reload, Back and Forward come
+  back to it. A page moved to by a drop takes the dropped page's place in the history. Back,
+  Forward and an address typed ask what the links ask where the step would lose staged edits or
+  stop a run, and staying goes back to the step the browser was at, the history as it was; a
+  step taken while they ask is asked about anew. That needs the browser's Navigation API, without
+  which the step goes unasked.
+- **Switching** keeps the connection, the database, the table in front, and the edits staged in
+  either view: Tabbed opens a tab for each table that has some. Tabbed view's tabs and their SQL,
+  and Classic's SQL tabs, are kept with the workspace while it is open, and saved in the browser
+  where it can keep them, so a browser that keeps nothing loses none of them to a switch. It asks
+  first while a statement or a Go runs, which stops with its editor. In Classic view, Connections
+  and another database ask first where staged edits would go, and so does closing or reloading
+  the page.
+- **Names** from the database show cleaned everywhere in Classic view, in the parts it shares
+  with Tabbed view too: on one line, with nothing that hides part of them or turns the line
+  around, long ones cut short with the whole in their title and on focus.
+- **Shortcuts:** ⌘P open a table's Browse, ⌘K open another database, ⌘E the page's SQL tab, ⌘R
+  refresh, ⌘F the table's filter bar, or the tree's filter elsewhere. ⌘S reviews a table's staged
+  edits, ⌘Z steps back.
+
+Tabbed view is the default, and is as it was, but for one fix: its filter bar now filters on a
+column whose name starts with a space or holds two in a row. A host makes Classic its default with
+`view: 'classic'` in `createDbAdmin()` (and in `createDbRoute()`, which takes the same options), or
+`otw-db --view classic`; each person's own choice, which their browser keeps, wins over it. A host
+that embeds the app with `<otw-db-app>` can put `"view": "classic"` in its `config`. The CMS plugin
+opens in Tabbed view, and its toolbar switches as everywhere.
 
 ## Connections
 
@@ -956,6 +1044,7 @@ DB_ADMIN_MAIN_URL=postgres://… npx @otwdesign/db
 ```
 
 It listens on 127.0.0.1:4010 and prints a link with a one-time token, which signs your browser in.
+`--view classic` opens it in [Classic view](#classic-view).
 
 ## Drivers
 

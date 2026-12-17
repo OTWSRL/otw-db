@@ -27,6 +27,13 @@ const PATHS = {
   switch: 'M3 5.5h9.5L10 3 M13 10.5H3.5L6 13',
   history: 'M2.5 8a5.5 5.5 0 1 0 1.6-3.9 M2.5 2.5v2.5H5 M8 5v3l2 1.5',
   save: 'M3 2.5h8l2 2v9H3z M5.5 2.5v3h4v-3 M5 13.5v-4h6v4',
+  // A page with a tree beside it: Classic view.
+  classic:
+    'M2.5 3.5h11v9h-11z M6 3.5v9 M3.8 5.8h1 M3.8 7.8h1 M3.8 9.8h1 M7.8 6h4 M7.8 8h4 M7.8 10h2.5',
+  // Tabs over a page: Tabbed view.
+  tabbed: 'M2.5 5.5h11v7h-11z M2.5 5.5V3.5h4v2 M6.5 3.5h4v2',
+  home: 'M2.5 7.5L8 3l5.5 4.5 M4 6.5v6h3v-3.5h2v3.5h3v-6',
+  chevron: 'M6 4l4 4-4 4',
 } as const
 
 export type IconName = keyof typeof PATHS

@@ -1,9 +1,9 @@
 import { createServer, type Server } from 'node:http'
 import type { AddressInfo } from 'node:net'
 import express from 'express'
-import { afterEach, describe, expect, inject, it } from 'vitest'
+import { afterEach, describe, expect, inject, it, vi } from 'vitest'
 import { createDbAdmin, type DbAdmin } from '@otwdesign/db-core'
-import { startServer, type RunningServer } from '../src/cli.ts'
+import { main, startServer, type RunningServer } from '../src/cli.ts'
 import { toNodeHandler } from '../src/index.ts'
 
 const url = inject('postgresUrl')
@@ -151,5 +151,42 @@ describe('otw-db', () => {
   it('listens on this machine only, unless told otherwise', async () => {
     server = await startServer({ connections: [], port: 0 })
     expect(new URL(server.url).hostname).toBe('127.0.0.1')
+  })
+
+  it('opens in the view it is told to until each person chooses theirs', async () => {
+    server = await startServer({ connections: [], port: 0, view: 'classic' })
+    const page = await (await fetch(new URL(server.url).origin)).text()
+    expect(page).toContain('&quot;view&quot;:&quot;classic&quot;')
+  })
+})
+
+describe('the otw-db command', () => {
+  it('takes --view tabbed or classic, and nothing else', async () => {
+    await expect(main(['--view', 'grid'])).rejects.toThrow('--view is tabbed or classic.')
+    await expect(main(['--view', 'Classic'])).rejects.toThrow('--view is tabbed or classic.')
+  })
+
+  it('opens the page it serves in the view --view names', async () => {
+    const signals = ['SIGINT', 'SIGTERM'] as const
+    const before = signals.map((signal) => process.listeners(signal))
+    const said = vi.spyOn(process.stdout, 'write').mockImplementation(() => true)
+    vi.stubEnv('DB_ADMIN_VIEWS_URL', url)
+    let running: RunningServer | undefined
+    try {
+      running = await main(['--view', 'classic', '--port', '0'])
+      expect(String(said.mock.calls.at(-1)?.[0])).toContain(running!.url)
+      const page = await (await fetch(new URL(running!.url).origin)).text()
+      expect(page).toContain('&quot;view&quot;:&quot;classic&quot;')
+    } finally {
+      await running?.close()
+      said.mockRestore()
+      vi.unstubAllEnvs()
+      // The command's own way out, which a test's server mustn't leave behind.
+      signals.forEach((signal, i) => {
+        for (const listener of process.listeners(signal)) {
+          if (!before[i]!.includes(listener)) process.removeListener(signal, listener)
+        }
+      })
+    }
   })
 })

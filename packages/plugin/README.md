@@ -10,7 +10,9 @@ npm install @otwdesign/plugin-db
 Add it to `cms.config.json`'s `plugins`. Administrators get Database in the admin menu (the
 `db.manage` capability). The site's own database is read-only unless `DB_ADMIN_SITE_ACCESS=write`;
 other databases come from `DB_ADMIN_<NAME>_URL`. On an embedded database (PGlite), a heavy statement
-holds the whole site until it finishes, and the screen says so.
+holds the whole site until it finishes, and the screen says so. The toolbar's Classic view shows
+the same tool a page at a time, with a tree of databases, and each administrator's browser keeps
+their choice.
 
 ## What it costs a site
 

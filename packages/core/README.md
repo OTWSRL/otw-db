@@ -18,6 +18,9 @@ export const dbAdmin = createDbAdmin({
 })
 ```
 
+`view: 'classic'` opens the app in Classic view, a page at a time with a tree of databases, until
+each person chooses theirs in its toolbar, which their browser keeps; `tabbed` is the default.
+
 ## Importing SQL
 
 A MySQL or MariaDB connection with `write` access takes `.sql` and `.sql.gz` files from the

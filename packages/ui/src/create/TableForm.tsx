@@ -1,5 +1,6 @@
 import { useId, useLayoutEffect, useRef } from 'react'
 import type { CreateColumnType, CreateLists } from '@otwdesign/db-core'
+import { useNames } from '../workspace/context.ts'
 import {
   characterSetOf,
   columnChanged,
@@ -45,6 +46,7 @@ const GROUPS: readonly { group: CreateColumnType['group']; title: string }[] = [
  */
 export function TableForm({ lists, fields, onChange, disabled, autoFocus }: Props) {
   const id = useId()
+  const names = useNames()
   const form = useRef<HTMLDivElement>(null)
   // Where the focus goes once a row is taken away or moved: the button that had it went with
   // its row, and the browser hands the focus to nothing, where Escape isn't heard.
@@ -93,7 +95,7 @@ export function TableForm({ lists, fields, onChange, disabled, autoFocus }: Prop
         </option>
         {lists.databases.map(({ name, privileges }) => (
           <option key={name} value={name} disabled={!privileges.includes('CREATE')}>
-            {name}
+            {names.name(name)}
           </option>
         ))}
       </select>

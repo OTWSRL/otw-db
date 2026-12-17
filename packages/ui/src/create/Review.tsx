@@ -1,5 +1,6 @@
 import type { CreatePlan } from '@otwdesign/db-core'
 import type { Connection } from '../api.ts'
+import { useNames } from '../workspace/context.ts'
 
 /**
  * The statements as the server wrote them, and what it is likely to make of them. On production
@@ -15,6 +16,7 @@ export function Review({
   production: boolean
   connection: Connection
 }) {
+  const names = useNames()
   const one = plan.statements.length === 1
   return (
     <>
@@ -31,11 +33,11 @@ export function Review({
         {production ? '' : ` on ${connection.label}`}. MySQL can’t undo what runs.
       </p>
       <section aria-label="Statements">
-        <pre>{plan.statements.map((s) => `${s};`).join('\n')}</pre>
+        <pre>{names.lines(plan.statements.map((s) => `${s};`).join('\n'))}</pre>
       </section>
       {plan.notes.map((note) => (
         <div key={note.message} className="notice warning" role={note.refusal ? 'alert' : 'status'}>
-          {note.message}
+          {names.lines(note.message)}
           {note.refusal && ' The server is likely to refuse it; it decides.'}
         </div>
       ))}

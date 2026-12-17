@@ -142,4 +142,7 @@ const connections = connectionsFromEnv({
   DB_ADMIN_SERVER_TAG: 'production',
 })
 await startServer({ connections, port: PORT, token: TOKEN })
-console.log(`e2e server on http://127.0.0.1:${PORT}`)
+// The same, as a host that opens in Classic view: the port after, so its own origin, whose
+// browser storage holds no one's choice yet.
+await startServer({ connections, port: PORT + 1, token: TOKEN, view: 'classic' })
+console.log(`e2e server on http://127.0.0.1:${PORT}, and in Classic view on ${PORT + 1}`)

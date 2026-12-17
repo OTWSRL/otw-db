@@ -5,7 +5,7 @@
  * in the core's source: this one is types alone, and stays so.
  */
 export type * from './types.ts'
-export type { UiConfig } from './ui.ts'
+export type { UiConfig, UiView } from './ui.ts'
 export type { BackupOptions } from './backup/api.ts'
 export type { SchemaChoice } from './backup/dump.ts'
 export type { BackupHeader, BackupSummary } from './backup/format.ts'

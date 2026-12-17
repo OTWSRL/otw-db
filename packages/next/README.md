@@ -36,6 +36,9 @@ DB_ADMIN_MAIN_URL=postgres://…                   # or the app's own DATABASE_U
 
 Set the same variables on your host (`vercel env add DB_ADMIN_PASSWORD`), and open `/db`.
 
+`createDbRoute()` takes `createDbAdmin()`'s options too: `createDbRoute({ view: 'classic' })` opens
+it in Classic view until each person chooses theirs in the toolbar.
+
 ## Who gets in
 
 - **The password:** `/db/sign-in` asks for it and sets a session for 12 hours. Changing the

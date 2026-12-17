@@ -21,7 +21,7 @@ export {
   type DbAdminRoute,
 } from './handler.ts'
 export { ROUTES } from './routes.ts'
-export { renderAsset, renderIndex, type UiAssets, type UiConfig } from './ui.ts'
+export { renderAsset, renderIndex, type UiAssets, type UiConfig, type UiView } from './ui.ts'
 export type * from './types.ts'
 // Types only: the backup code itself loads on the first backup or restore.
 export type { BackupOptions } from './backup/api.ts'

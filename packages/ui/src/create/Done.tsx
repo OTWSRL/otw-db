@@ -1,5 +1,6 @@
 import { useState } from 'react'
 import type { CreateDone, CreateOutcome } from '@otwdesign/db-core'
+import { useNames } from '../workspace/context.ts'
 
 const STATES: ReadonlyMap<CreateOutcome['state'], string> = new Map([
   ['ran', 'Ran'],
@@ -16,23 +17,24 @@ export const mayHaveRun = ({ state }: CreateOutcome) => state === 'ran' || state
  * doubt. Under it, what the caller adds: what the sidebar shows, a user's password.
  */
 export function Outcomes({ done }: { done: CreateDone }) {
+  const names = useNames()
   return (
     <>
       <h2>Done</h2>
       <ol className="create-outcomes" aria-label="Statements run">
         {done.outcomes.map(({ statement, state, error }) => (
           <li key={statement} className={`outcome-${state}`}>
-            <code>{statement};</code>
+            <code>{names.lines(statement)};</code>
             <div>
               {STATES.get(state)}
-              {error && `: ERROR ${error.errno} (${error.code}): ${error.message}`}
+              {error && `: ERROR ${error.errno} (${error.code}): ${names.lines(error.message)}`}
             </div>
           </li>
         ))}
       </ol>
       {done.notes?.map((note) => (
         <div key={note.message} className="notice warning">
-          {note.message}
+          {names.lines(note.message)}
         </div>
       ))}
     </>

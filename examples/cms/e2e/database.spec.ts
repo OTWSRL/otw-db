@@ -129,6 +129,100 @@ test('keeps its styles to itself: the admin’s page has none of its elements', 
   ).toBe(1)
 })
 
+// Classic view in the admin: its frame, tree, links and keys inside the shadow root, laid out by
+// the one stylesheet the element loads, and none of it on the admin's page.
+test('switches to Classic view inside its shadow root, and back', async ({ page }) => {
+  const failures: string[] = []
+  page.on('pageerror', (error) => failures.push(error.message))
+  await openDatabase(page)
+  await app(page).getByRole('button', { name: 'Classic view' }).click()
+  const tree = app(page).getByRole('tree', { name: 'Databases and tables' })
+  await expect(tree).toBeVisible()
+  expect(
+    await app(page)
+      .locator('.classic')
+      .evaluate((frame) => getComputedStyle(frame).display),
+  ).toBe('grid')
+  expect(await page.evaluate(() => document.querySelectorAll('.classic').length)).toBe(0)
+  await tree
+    .getByRole('treeitem')
+    .filter({ hasText: /^cms_users$/ })
+    .click()
+  const users = app(page).getByRole('grid', { name: 'public.cms_users' })
+  await expect(users.getByRole('gridcell', { name: ADMIN.email })).toBeVisible()
+  await expect(page).toHaveURL(/\/admin\/db#site\?schema=public&table=cms_users$/)
+  // A read-only connection: nothing to edit, copy or delete.
+  await expect(app(page).getByRole('button', { name: /^Edit row/ })).toHaveCount(0)
+  await app(page)
+    .getByRole('navigation', { name: 'Table pages' })
+    .getByRole('link', { name: 'Structure' })
+    .click()
+  await expect(app(page).getByRole('table', { name: 'Columns' })).toContainText('email')
+  // The keys move through the tree, the focus found inside the shadow root.
+  await app(page).getByLabel('Filter databases and tables').fill('cms_users')
+  await app(page).getByLabel('Filter databases and tables').press('ArrowDown')
+  await page.keyboard.press('ArrowDown')
+  await page.keyboard.press('Enter')
+  await expect(users.getByRole('gridcell', { name: ADMIN.email })).toBeVisible()
+  await app(page)
+    .getByRole('navigation', { name: 'Breadcrumb' })
+    .getByRole('link', { name: /^Server:/ })
+    .click()
+  await expect(app(page).getByRole('table', { name: 'Schemas' })).toContainText('public')
+  await app(page).getByRole('button', { name: 'Tabbed view' }).click()
+  await expect(app(page).getByLabel('Connection', { exact: true })).toContainText(/PGlite/)
+  expect(failures).toEqual([])
+})
+
+// The browser's Back in Classic view, where the host's router owns the address's path: a step
+// that would stop a statement asks first, and staying puts the address back, path and all.
+test('asks before Back would stop a statement in Classic view, and stays where it was', async ({
+  page,
+}) => {
+  const failures: string[] = []
+  page.on('pageerror', (error) => failures.push(error.message))
+  await openDatabase(page)
+  await app(page).getByRole('button', { name: 'Classic view' }).click()
+  const tree = app(page).getByRole('tree', { name: 'Databases and tables' })
+  await tree
+    .getByRole('treeitem')
+    .filter({ hasText: /^cms_users$/ })
+    .click()
+  await app(page)
+    .getByRole('navigation', { name: 'Breadcrumb' })
+    .getByRole('link', { name: /^Server:/ })
+    .click()
+  await app(page)
+    .getByRole('navigation', { name: 'Server pages' })
+    .getByRole('link', { name: 'SQL' })
+    .click()
+  await expect(page).toHaveURL(/\/admin\/db#site\?tab=sql$/)
+  const steps = await page.evaluate(() => history.length)
+  await app(page).locator('.tab-body:not([hidden]) .cm-content').click()
+  await page.keyboard.insertText('SELECT count(*) FROM generate_series(1, 10000000)')
+  await page.keyboard.press(`${MOD}+Enter`)
+  const cancel = app(page).locator('.bottombar').getByRole('button', { name: 'Cancel' })
+  await expect(cancel).toBeVisible()
+  await page.goBack()
+  await expect(page).toHaveURL(/\/admin\/db#site$/)
+  await page.goBack()
+  const ask = app(page).getByRole('alertdialog', { name: 'Leave this page?' })
+  await expect(ask).toContainText('A statement runs: it stops')
+  await ask.getByRole('button', { name: 'Cancel' }).click()
+  await expect(page).toHaveURL(/\/admin\/db#site$/)
+  expect(await page.evaluate(() => history.length)).toBe(steps)
+  await expect(app(page).getByRole('table', { name: 'Schemas' })).toBeVisible()
+  // The statement ran on meanwhile, and is over before the view switches.
+  await app(page)
+    .getByRole('navigation', { name: 'Server pages' })
+    .getByRole('link', { name: 'SQL' })
+    .click()
+  await expect(cancel).toHaveCount(0, { timeout: 60_000 })
+  await app(page).getByRole('button', { name: 'Tabbed view' }).click()
+  await expect(app(page).getByLabel('Connection', { exact: true })).toContainText(/PGlite/)
+  expect(failures).toEqual([])
+})
+
 test('opens and closes the console, which lists what ran', async ({ page }) => {
   const failures: string[] = []
   page.on('pageerror', (error) => failures.push(error.message))

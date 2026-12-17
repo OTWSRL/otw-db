@@ -1,5 +1,11 @@
 import type { SQLNamespace } from '@codemirror/lang-sql'
-import { useEffect, useRef, useState, type MouseEvent as ReactMouseEvent } from 'react'
+import {
+  useEffect,
+  useRef,
+  useState,
+  type MouseEvent as ReactMouseEvent,
+  type ReactNode,
+} from 'react'
 import { ApiError, type ScriptEndLine, type ScriptLine, type ScriptResult } from '../api.ts'
 import { remember } from '../history.ts'
 import { GO_KEYS, RUN_KEYS } from '../keys.ts'
@@ -20,7 +26,7 @@ import { toCsv, toJson } from '@otwdesign/db-core/format'
 import { ConfirmDialog } from '../ui/Dialog.tsx'
 import { download, ExportMenu } from '../ui/ExportMenu.tsx'
 import { Icon } from '../ui/icons.tsx'
-import { useWorkspace } from './context.ts'
+import { useNames, useWorkspace } from './context.ts'
 import { DataGrid, type Cell } from './DataGrid.tsx'
 import { EditorOnDemand } from './EditorOnDemand.tsx'
 
@@ -37,6 +43,11 @@ interface Props {
   split: SplitDialect
   active: boolean
   onHistory(): void
+  /**
+   * Where its statements run, said over the editor (Classic view's SQL tab, a page whose name
+   * isn't where they run), and in the sentence a production run's question adds.
+   */
+  where?: { note: ReactNode; said: string }
 }
 
 /** A run's statements, each with what became of it, once it is over. */
@@ -68,11 +79,15 @@ export function QueryTab({
   split,
   active,
   onHistory,
+  where,
 }: Props) {
-  const { api, connection, scope, log, showRow } = useWorkspace()
+  const { api, connection, scope, log, showRow, work } = useWorkspace()
+  const names = useNames()
   const [run, setRun] = useState<Run | null>(null)
   const [shown, setShown] = useState(0)
   const [running, setRunning] = useState<{ id: string; at: number; of: number } | null>(null)
+  /** What the run started last runs: every statement, or the one at the cursor. */
+  const [runs, setRuns] = useState<'go' | 'statement'>('go')
   const [pending, setPending] = useState<Statement[] | null>(null)
   const [selected, setSelected] = useState<Cell | null>(null)
   const [editorShare, setEditorShare] = useState(45)
@@ -93,12 +108,21 @@ export function QueryTab({
     }
   }, [])
 
+  // While a run runs, leaving the workspace or its view stops it: the workspace asks first.
+  const busy = running !== null
+  useEffect(() => {
+    if (!busy) return
+    work.running(id, runs)
+    return () => work.running(id, null)
+  }, [work, id, busy, runs])
+
   // A write viewer's run is one session on the server, where the driver has it; a read viewer's,
   // and SQLite's, a request a statement.
   const sessions = connection.capabilities?.script === true && connection.access === 'write'
 
-  function start(_mode: 'current' | 'all', targets: Statement[]) {
+  function start(mode: 'current' | 'all', targets: Statement[]) {
     if (running || !targets.length) return
+    setRuns(mode === 'all' ? 'go' : 'statement')
     const refused = tooBig(targets)
     if (refused) {
       setRun({ outcomes: [], durationMs: 0, error: new ApiError(0, 'too-large', refused) })
@@ -288,6 +312,7 @@ export function QueryTab({
           {connection.warning}
         </div>
       )}
+      {where?.note}
       <div className="query" ref={body} style={{ ['--editor' as string]: `${editorShare}%` }}>
         <EditorOnDemand
           value={sql}
@@ -336,7 +361,7 @@ export function QueryTab({
           {note && !running && <div className="message transaction-note">{note}</div>}
           {run?.error && !running && (
             <div className="notice" role="alert">
-              {run.error.message}
+              {names.lines(run.error.message)}
             </div>
           )}
           {outcome?.state === 'failed' && <QueryErrorView outcome={outcome} sql={sql} />}
@@ -414,7 +439,8 @@ export function QueryTab({
               ? 'This may change it:'
               : `${writes.length} of these ${pending.length} statements may change it:`}
           </p>
-          <pre>{writes.map((s) => s.text).join(';\n\n')}</pre>
+          <pre>{names.lines(writes.map((s) => s.text).join(';\n\n'))}</pre>
+          {where && <p>{where.said}</p>}
         </ConfirmDialog>
       )}
     </div>
@@ -442,6 +468,7 @@ function QueryErrorView({
   sql: string
 }) {
   const { error, statement } = outcome
+  const names = useNames()
   let where = ''
   if (error.position) {
     const offset = statement.from + error.position - 1
@@ -452,11 +479,11 @@ function QueryErrorView({
   }
   return (
     <div className="notice" role="alert">
-      {error.message}
+      {names.lines(error.message)}
       {where}
       {error.sqlState && <div className="detail">SQLSTATE {error.sqlState}</div>}
-      {error.detail && <div className="detail">{error.detail}</div>}
-      {error.hint && <div className="detail">Hint: {error.hint}</div>}
+      {error.detail && <div className="detail">{names.lines(error.detail)}</div>}
+      {error.hint && <div className="detail">Hint: {names.lines(error.hint)}</div>}
     </div>
   )
 }

@@ -141,6 +141,53 @@ test('filters with the filter bar, and counts exactly', async ({ page }) => {
   await expect(cell(page, 'public.posts', 1, 3)).toHaveText('Post number 1')
 })
 
+test('filters on a column whose name holds two spaces in a row, or starts with one', async ({
+  page,
+}) => {
+  const table = `spaced_${Date.now().toString(36)}`
+  const name = `shop.${table}`
+  const query = (sql: string) =>
+    page.request.post('/api/query', {
+      headers: { 'x-db-admin': '1' },
+      data: { connection: 'shop', sql },
+    })
+  await signIn(page)
+  const made = await query(
+    `CREATE TABLE ${name} (id INT PRIMARY KEY, \`a  b\` INT, \` lead\` VARCHAR(20))`,
+  )
+  expect(made.ok(), await made.text()).toBe(true)
+  try {
+    const filled = await query(`INSERT INTO ${name} VALUES (1, 10, 'first'), (2, 20, 'second')`)
+    expect(filled.ok(), await filled.text()).toBe(true)
+    await page.getByRole('button', { name: 'Shop', exact: true }).click()
+    await page.getByRole('button', { name: new RegExp(`^${table}`) }).click()
+    await expect(cell(page, name, 2, 1)).toHaveText('2')
+    await page.keyboard.press(`${MOD}+f`)
+    const bar = page.getByRole('form', { name: 'Filters' })
+    /** Applies the bar, and says what the server answered for the rows. */
+    const apply = async () => {
+      const rows = page.waitForResponse((r) => new URL(r.url()).pathname === '/api/rows')
+      await bar.getByLabel('Value').press('Enter')
+      const answer = await rows
+      expect(answer.ok(), await answer.text()).toBe(true)
+    }
+    // Chosen as a person sees them: a browser shows a name's spaces run together.
+    await bar.getByLabel('Column').selectOption({ label: 'a b' })
+    await bar.getByLabel('Operator').selectOption('=')
+    await bar.getByLabel('Value').fill('20')
+    await apply()
+    await expect(cell(page, name, 1, 1)).toHaveText('2')
+    await expect(cell(page, name, 2, 1)).toHaveCount(0)
+    await bar.getByLabel('Column').selectOption({ label: 'lead' })
+    await bar.getByLabel('Value').fill('first')
+    await apply()
+    await expect(cell(page, name, 1, 1)).toHaveText('1')
+    await expect(cell(page, name, 2, 1)).toHaveCount(0)
+  } finally {
+    expect((await query(`DROP TABLE IF EXISTS ${name}`)).ok()).toBe(true)
+  }
+})
+
 test('shows a table’s structure: columns, indexes, keys and checks', async ({ page }) => {
   await open(page, 'Blog')
   await page.getByRole('button', { name: /^posts/ }).click()
@@ -4385,7 +4432,8 @@ COMMIT;
   test('keeps asking the server about an import that waits for a choice, and goes on when one is made', async ({
     page,
   }) => {
-    const table = `kept_${run}`
+    // A name of its own: another describe's `run` may be the same, and its tables are in shop too.
+    const table = `waiting_${run}`
     const asked: string[] = []
     page.on('request', (request) => {
       const { pathname } = new URL(request.url())

@@ -95,16 +95,11 @@ export function Sidebar({
     if (back) menu?.opener?.focus()
     setMenu(null)
   }
-  const shownOptions = menus?.options?.database === schema ? menus.options : null
-  // Where the server refused to say what may go in this database, nothing may, and it says why.
-  const refused: DropChoice | null =
-    shownOptions && 'refused' in shownOptions ? { allowed: false, why: shownOptions.refused } : null
-  const options = shownOptions && !('refused' in shownOptions) ? shownOptions : null
+  const choices = choicesIn(menus?.options ?? null, schema)
 
   /** A table's or view's menu: open, its structure, and what may be dropped. */
   const itemMenu = (t: TableSummary) => {
-    const found = options?.items.find((item) => item.name === t.name)
-    const allowed = refused ? { drop: refused, empty: refused } : found
+    const allowed = choices.item(t.name)
     const target = { database: t.schema, name: t.name }
     const items: MenuEntry[] = [{ label: 'Open', onPick: () => onOpen(t) }]
     if (t.kind === 'view') {
@@ -169,7 +164,7 @@ export function Sidebar({
                     items={[
                       {
                         label: 'Drop database…',
-                        choice: refused ?? options?.drop,
+                        choice: choices.database,
                         onPick: () => menus.onDrop({ kind: 'database', database: schema }),
                       },
                     ]}
@@ -319,6 +314,35 @@ export function Sidebar({
       </div>
     </aside>
   )
+}
+
+/**
+ * What may be dropped and emptied in `schema`, as drop-options said: the database, and each of its
+ * tables and views. Where the server refused to say, nothing may, and its refusal says why; where
+ * nothing was said yet, or not of this database, nothing is greyed.
+ */
+export function choicesIn(
+  given: MenuOptions | null,
+  schema: string,
+): {
+  database: DropChoice | undefined
+  item(name: string): { drop?: DropChoice | undefined; empty?: DropChoice | undefined } | undefined
+} {
+  const shownOptions = given?.database === schema ? given : null
+  // Where the server refused to say what may go in this database, nothing may, and it says why.
+  const refused: DropChoice | null =
+    shownOptions && 'refused' in shownOptions ? { allowed: false, why: shownOptions.refused } : null
+  const options = shownOptions && !('refused' in shownOptions) ? shownOptions : null
+  // By name, made once asked: a database's Structure asks for each of its rows.
+  let byName: Map<string, DropOptions['items'][number]> | undefined
+  return {
+    database: refused ?? options?.drop,
+    item(name) {
+      if (refused) return { drop: refused, empty: refused }
+      byName ??= new Map(options?.items.map((i) => [i.name, i]))
+      return byName.get(name)
+    },
+  }
 }
 
 /** One of a menu's items: greyed, with why, where its choice isn't allowed. */
